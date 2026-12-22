@@ -1,0 +1,591 @@
+#!/usr/bin/env bash
+set -euo pipefail
+case ":$PATH:" in *:/usr/local/bin:*) ;; *) export PATH="$PATH:/usr/local/bin" ;; esac
+
+lib="$(CDPATH= cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)/lib"
+DEN_BIN=${DEN_BIN:-${lib%/lib}/den}
+[[ -d "$lib" ]] || lib="${DEN_LIB_DIR:-/usr/local/lib/den}"
+source "$lib/common.sh"
+source "$lib/platform.sh"
+source "$lib/service.sh"
+for module in state txn assets server landing relay client menu; do source "$lib/$module.sh"; done
+
+usage() {
+    cat <<'EOF'
+用法：den help | version | platform | menu | status | apply | rules update
+  den install [--role server] --endpoint domain[:port] (--cert file --key file | --cf-token token) [--user id] [--uuid uuid] [--path path] [--skip-assets]
+  den install [--role client] --lan-iface iface --lan-cidr cidr [--china-dns csv] [--uri uri --tag tag [--no-doh]] [--fallback-doh url] [--skip-assets]
+  den install --role landing (--endpoint domain[:port] | --domain domain [--listen-port port]) [--public-port port] [--connect-host host] [--connect-port port] (--cert file --key file | --cf-token token) [--user id] [--uuid uuid] [--path path] [--skip-assets]
+  den install --role relay [--engine auto|nft|xray] [--skip-assets]
+  den cert import --cert file --key file
+  den rproxy enable (--endpoint domain[:port] | --listen-port port) [--public-port port] [--uuid uuid] [--security tls|none] [--cert file --key file]
+  den rproxy enable --server host[:port] --uuid uuid [--security tls|none] [--sni domain]
+  den rproxy add name ext_port [target_host target_port] [--proto tcp|udp|tcp,udp] [--tag tag]
+  den rproxy disable | del name | list | show (relay)
+  den fwd0 enable --domain domain --public-host host --public-port port [--listen-port port] [--path path] [--user id] [--uuid uuid] [--cert file --key file]
+  den fwd0 disable | user list | user add id [uuid] | user del id | show [id] [--qr]
+  den forward list | add name listen_port target_host target_port [--proto tcp|udp|tcp,udp] [--public-port port] | del name | refresh
+  den user list | add id [uuid] | del id | show [id] [--qr]
+  den node list | import tag uri [--primary] [--no-doh] [--sni domain] | add tag domain[:port] uuid path [sni] [--primary] [--no-doh] [--sni domain]
+  den node use tag | del tag [new_primary_tag] | ping tag
+EOF
+}
+
+usage_error() {
+    den_log_error "$1"
+    usage >&2
+    exit 2
+}
+
+den_state_path() {
+    state=$DEN_STATE_FILE
+    if [[ $state == "$_DEN_INITIAL_ETC_DIR/state.json" ]]; then state=$DEN_ETC_DIR/state.json; fi
+}
+
+den_load_state() {
+    den_state_path
+    [[ -f $state ]] || { den_log_error '尚未安装，请先执行 den install'; return 1; }
+    den_state_validate "$state" || return 1
+    role=$(jq -er .role "$state") || return 1
+    [[ -z ${1:-} || $role == "$1" ]] || { den_log_error "当前为 $role，仅 $1 可用"; return 1; }
+}
+
+den_activate() {
+    local conf=$1 service
+    shift
+    den_svc_daemon_reload || return 1
+    if ! "${DEN_SYSCTL_CMD:-sysctl}" -p "$conf"; then
+        if [[ ${role:-} != client ]]; then
+            den_log_warn '当前环境不支持写入 BBR sysctl（如非特权容器），已跳过'
+        else
+            return 1
+        fi
+    fi
+    if [[ $role == relay ]]; then den_relay_switch || return 1; fi
+    for service in "$@"; do
+        den_svc_enable "$service" || return 1
+        if [[ $service == nginx ]]; then
+            den_svc_reload nginx || den_svc_restart nginx || return 1
+        else
+            den_svc_restart "$service" || return 1
+        fi
+        if [[ -z ${DEN_SVC_RUNNER:-} ]]; then
+            sleep 1
+            den_svc_is_active "$service" >/dev/null 2>&1 || {
+                den_log_error "服务启动后未处于运行状态: $service"
+                return 1
+            }
+        fi
+    done
+}
+
+den_server_activate() {
+    den_activate "${DEN_SERVER_SYSCTL_CONF:-/etc/sysctl.d/99-den-bbr.conf}" den-xray den-mosdns nginx
+}
+
+den_client_activate() {
+    den_activate "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}" den-xray den-mosdns den-tproxy
+}
+
+den_landing_activate() {
+    den_activate "${DEN_LANDING_SYSCTL_CONF:-${DEN_SERVER_SYSCTL_CONF:-/etc/sysctl.d/99-den-bbr.conf}}" den-xray
+}
+
+den_role_services() {
+    case $role in
+        server) echo 'den-xray den-mosdns nginx' ;;
+        client) echo 'den-xray den-mosdns den-tproxy' ;;
+        landing) echo den-xray ;;
+        relay)
+            if [[ $DEN_INIT == systemd ]]; then echo 'den-xray den-relay-nft den-relay-dns.timer'
+            else echo 'den-xray den-relay-nft crond'; fi ;;
+    esac
+}
+
+den_service_enabled() {
+    if [[ $DEN_INIT == systemd ]]; then _den_svc_exec systemctl is-enabled --quiet "$1"
+    else [[ -e /etc/runlevels/default/$1 ]]; fi
+}
+
+den_relay_disable() {
+    if den_svc_is_active "$1" >/dev/null 2>&1; then den_svc_stop "$1" 2>/dev/null || return 1; fi
+    if den_service_enabled "$1"; then den_svc_disable "$1" 2>/dev/null || return 1; fi
+}
+
+den_relay_switch() {
+    if [[ $need_nft == true ]]; then
+        if [[ $(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || :) != 1 ]]; then
+            "${DEN_SYSCTL_CMD:-sysctl}" -w net.ipv4.ip_forward=1 || return 1
+        fi
+    else
+        den_relay_disable den-relay-nft || return 1
+    fi
+    if [[ $need_xray != true ]]; then den_relay_disable den-xray || return 1; fi
+    if [[ $DEN_INIT == systemd && $refresh == 0 ]]; then den_relay_disable den-relay-dns.timer || return 1; fi
+}
+
+den_relay_activate() {
+    local runtime=${DEN_RELAY_RUNTIME_FILE:-$DEN_ETC_DIR/relay-runtime.json} need_nft need_xray refresh=0
+    need_nft=$(jq -r .needNft "$runtime") || return 1
+    need_xray=$(jq -r .needXray "$runtime") || return 1
+    set --
+    if [[ $need_nft == true ]]; then
+        set -- den-relay-nft
+        if jq -e .hasDomains "$runtime" >/dev/null; then
+            refresh=1
+            if [[ $DEN_INIT == systemd ]]; then set -- "$@" den-relay-dns.timer
+            else set -- "$@" crond; fi
+        fi
+    fi
+    if [[ $need_xray == true ]]; then set -- "$@" den-xray; fi
+    den_activate "${DEN_RELAY_SYSCTL_CONF:-/etc/sysctl.d/99-den-relay.conf}" "$@" || return 1
+    if [[ $DEN_INIT == openrc && $refresh == 0 && -f $staging/root.cron && -f $DEN_TXN_DIR/active-crond ]]; then
+        den_svc_restart crond || return 1
+    fi
+}
+
+den_relay_cron_plan() {
+    local stage=$1 manifest=$2 cron=${DEN_RELAY_CRON_FILE:-/etc/crontabs/root} src=/dev/null
+    if [[ -f $cron ]]; then src=$cron; fi
+    if [[ ! -f $stage/relay-dns.cron ]] && ! grep -qx '# den-relay-dns begin' "$src"; then return 0; fi
+    awk '/^# den-relay-dns begin$/ {if (skip) exit 1; skip=1; next}
+         /^# den-relay-dns end$/ {if (!skip) exit 1; skip=0; next}
+         !skip {print} END {if (skip) exit 1}' "$src" > "$stage/root.cron" || return 1
+    if [[ -f $stage/relay-dns.cron ]]; then
+        printf '# den-relay-dns begin\n%s\n# den-relay-dns end\n' "$(cat "$stage/relay-dns.cron")" >> "$stage/root.cron" || return 1
+    fi
+    printf 'root.cron|%s|0600\n' "$cron" >> "$manifest"
+}
+
+den_restore_services() {
+    local service failed=0
+    den_svc_daemon_reload || failed=1
+    if [[ ( $role == relay || $role == landing ) && ! -f $DEN_TXN_DIR/services-saved ]]; then return "$failed"; fi
+    # 先释放候选引擎占用的端口，再重启原服务。
+    if [[ $role == relay || $role == landing ]]; then
+        for service in "$@"; do
+            if [[ ! -f $DEN_TXN_DIR/active-$service ]] && den_svc_is_active "$service"; then
+                den_svc_stop "$service" || failed=1
+            fi
+        done
+    fi
+    for service in "$@"; do
+        if [[ $role == relay || $role == landing ]]; then
+            if [[ -f $DEN_TXN_DIR/enabled-$service ]]; then den_svc_enable "$service" || failed=1
+            elif den_service_enabled "$service"; then den_svc_disable "$service" || failed=1; fi
+        fi
+        if [[ -f $DEN_TXN_DIR/active-$service ]]; then
+            den_svc_restart "$service" || failed=1
+        elif [[ $role == relay || $role == landing ]]; then
+            continue
+        elif [[ -f $DEN_TXN_DIR/services-saved ]]; then
+            if den_svc_is_active "$service" 2>/dev/null; then den_svc_stop "$service" || failed=1; fi
+        elif [[ -f $DEN_STATE_FILE ]]; then
+            den_svc_restart "$service" || failed=1
+        fi
+    done
+    return "$failed"
+}
+
+_den_landing_rollback_hook() { den_restore_services den-xray; }
+_den_relay_rollback_hook() { den_restore_services $(den_role_services); }
+_den_server_rollback_hook() { den_restore_services den-xray den-mosdns nginx; }
+_den_client_rollback_hook() { den_restore_services den-xray den-mosdns den-tproxy; }
+
+den_render_checked() {
+    if [[ -f $work/base ]]; then
+        cmp -s "$work/base" "$DEN_STATE_FILE" || { den_log_error '状态已变化，请重试'; return 1; }
+    elif [[ -e $DEN_STATE_FILE ]]; then
+        den_log_error '状态已变化，请重试'; return 1
+    fi
+    "den_${role}_render" "$@" || return 1
+    if [[ $role == relay && $DEN_INIT == openrc ]]; then den_relay_cron_plan "$2" "$3" || return 1; fi
+    if [[ $action == den_relay_rproxy_enable || $action == den_client_fwd0_enable ]]; then
+        local prefix=rproxy
+        if [[ $role == client ]]; then prefix=fwd0; fi
+        if [[ -n $cert ]]; then
+            _den_cert_replace "$role" 0 "$cert" "$key" "$2/$prefix-fullchain.pem" "$2/$prefix-privkey.pem" || return 1
+            den_home_cert_manifest "$1" "$prefix" >> "$3" || return 1
+        elif [[ $prefix == fwd0 || $security == tls ]]; then
+            _den_cert_pair_check "$dir/$prefix-fullchain.pem" "$dir/$prefix-privkey.pem" || return 1
+        fi
+    fi
+    if [[ $role == landing && $action == install && -n $cert ]]; then
+        den_landing_cert_import "$cert" "$key" "$2/fullchain.pem" "$2/privkey.pem" || return 1
+        jq -r '.landing.cert | "fullchain.pem|\(.certFile)|0600","privkey.pem|\(.keyFile)|0600"' "$1" >> "$3" || return 1
+    fi
+}
+
+den_activate_checked() {
+    local service
+    for service in $(den_role_services); do
+        if [[ $role == relay || $role == landing ]] && den_service_enabled "$service"; then : > "$DEN_TXN_DIR/enabled-$service" || return 1; fi
+        if den_svc_is_active "$service" 2>/dev/null; then : > "$DEN_TXN_DIR/active-$service" || return 1; fi
+    done
+    : > "$DEN_TXN_DIR/services-saved" || return 1
+    "den_${role}_activate"
+}
+
+den_change() (
+    local action=$1 work next node
+    shift
+    umask 077
+    work=$(mktemp -d "${TMPDIR:-/tmp}/den-cli.XXXXXXXX") || return 1
+    trap 'rm -rf "$work"' EXIT
+    next=$work/next
+    if [[ -f $state ]]; then
+        cat "$state" > "$work/base" && jq -e --arg role "$role" '.role==$role' "$work/base" >/dev/null || return 1
+    fi
+    case $action in
+        install)
+            if [[ $role == server ]]; then
+                [[ -n $uuid ]] || uuid=$(den_server_gen_uuid) || return 1
+                den_server_build_state "$endpoint" "$user" "$uuid" "$path" "$cert" "$key" > "$next" || usage_error 'server 参数无效'
+                if [[ -n $token ]]; then
+                    den_server_save_cf_token "$token" && den_server_cert_issue "${endpoint%:*}" "${DEN_CF_TOKEN_FILE:-$DEN_ETC_DIR/cf-token.env}" || return 1
+                fi
+            elif [[ $role == landing ]]; then
+                [[ -n $uuid ]] || uuid=$(den_server_gen_uuid) || return 1
+                den_landing_build_state "$endpoint" "$user" "$uuid" "$path" '' '' "$public" "$host" "$cp" > "$next" || usage_error 'landing 参数无效'
+                if [[ -n $token ]]; then
+                    den_server_save_cf_token "$token" && den_landing_cert_issue "${endpoint%:*}" "${DEN_CF_TOKEN_FILE:-$DEN_ETC_DIR/cf-token.env}" || return 1
+                fi
+            elif [[ $role == relay ]]; then
+                den_relay_build_state "$engine" > "$next" || usage_error '无效引擎'
+                if [[ -f $work/base ]]; then jq --arg e "$engine" '.relay.engine=$e' "$work/base" > "$next" || return 1; fi
+            else
+                node=null
+                if [[ -n $uri ]]; then node=$(den_client_parse_vless_uri "$tag" "$uri" "$doh") || usage_error '链接无效'; fi
+                den_client_build_state "$iface" "$cidr" "$dns" "$node" > "$next" || usage_error 'client 参数无效'
+                if [[ -n $fallback ]]; then
+                    _den_client_edit "$next" "$work/dns" --arg url "$fallback" '.client.fallbackDoh=$url' && mv "$work/dns" "$next" || usage_error '无效 DoH'
+                fi
+            fi
+            if [[ $skip == 0 ]]; then
+                den_install_binary_asset xray "$DEN_ARCH" || return 1
+                if [[ $role == client || $role == server ]]; then den_install_binary_asset mosdns "$DEN_ARCH" && den_update_rules || return 1; fi
+            fi ;;
+        apply) cp "$work/base" "$next" || return 1 ;;
+        node_add) den_client_node_add "$work/base" "$1" "$next" "$2" || usage_error '节点无效或重复' ;;
+        *) "$action" "$work/base" "$@" "$next" || usage_error '用户、节点或转发规则无效，请检查标识、端口及替代主节点' ;;
+    esac
+    den_txn_apply "$next" den_render_checked "den_${role}_validate" den_activate_checked '' "_den_${role}_rollback_hook" 2>&1 >/dev/null | den_redact >&2 || {
+        den_log_error '配置事务失败'; return 1;
+    }
+    if [[ $action == install && ( $role == server || $role == landing ) ]]; then "den_${role}_share_info" "$state" "$user" --qr; fi
+)
+
+den_cmd_apply() { den_change apply; }
+den_cmd_user_add() { den_change den_${role}_user_add "$@"; }
+den_cmd_user_del() { den_change den_${role}_user_del "$@"; }
+den_cmd_node_use() { den_change den_client_node_select "$@"; }
+den_cmd_node_del() { den_change den_client_node_del "$@"; }
+den_cmd_node_import() {
+    local node
+    node=$(den_client_parse_vless_uri "$1" "$2" "$doh" "$sni") || usage_error '链接无效'
+    den_change node_add "$node" "$3"
+}
+den_cmd_node_add() {
+    local node
+    node=$(den_client_build_node "$1" "$2" "$3" "$4" "${sni:-$5}" "$doh") || usage_error '节点参数无效'
+    den_change node_add "$node" "$6"
+}
+
+den_cmd_status() {
+    local service active runtime=${DEN_RELAY_RUNTIME_FILE:-$DEN_ETC_DIR/relay-runtime.json} services
+    services=$(den_role_services)
+    printf '角色: %s\n平台: %s %s %s %s\n' "$role" "$DEN_OS" "$DEN_OS_VERSION" "$DEN_ARCH" "$DEN_INIT"
+    case $role in
+        client)
+            jq -r '.client | "主节点: \(.primaryTag)\n节点数: \(.nodes|length)"' "$state" || return 1
+            jq -r '.client |
+                "RproxyC: \(if .rproxyC.enabled then "\(.rproxyC.serverHost):\(.rproxyC.serverPort) \(.rproxyC.security) 映射数 \(.rproxyC.mappings|length)" else "off" end)",
+                "FWD0: \(if .fwd0.enabled then "\(.fwd0.listenPort) -> \(.fwd0.publicHost):\(.fwd0.publicPort) TLS 用户数 \(.fwd0.users|length)" else "off" end)"' "$state" || return 1
+            den_client_resolve_dns_mode "$state" | awk -F'|' '{print "国外 DNS: "$1 ($3==""?"":" ("$3")")}' || return 1 ;;
+        server) jq -r '"用户数: \(.server.users|length)"' "$state" || return 1 ;;
+        landing)
+            jq -r '.landing | "域名: \(.domain)\n监听端口: \(.listenPort)\n公网端口: \(.publicPort)",
+                (if .connectHost or .connectPort then "中转地址: \(.connectHost//.domain):\(.connectPort//.publicPort)" else empty end),
+                "用户数: \(.users|length)"' "$state" || return 1 ;;
+        relay)
+            jq -r '.relay | "转发策略: \(.engine)\n转发规则数: \(.forwards|length)"' "$state" || return 1
+            jq -r '"生效引擎: \(.effectiveEngine)\n回退原因: \(if .reason=="explicit" or .reason=="auto" then "-" else .reason end)",
+                "域名刷新: \(if .effectiveEngine=="nft" and .hasDomains then "5min" else "off" end)"' "$runtime" || return 1
+            jq -r '.relay.rproxyS | "RproxyS: \(if .enabled then "监听 \(.listenPort) 公网 \(.publicPort) \(.security) 映射数 \(.mappings|length)" else "off" end)"' "$state" || return 1
+            services=''
+            if jq -e 'if has("needNft") then .needNft else .effectiveEngine=="nft" end' "$runtime" >/dev/null; then
+                services=den-relay-nft
+                if jq -e .hasDomains "$runtime" >/dev/null; then
+                    if [[ $DEN_INIT == systemd ]]; then services+=" den-relay-dns.timer"; else services+=" crond"; fi
+                fi
+            fi
+            if jq -e '.needXray or .effectiveEngine=="xray"' "$runtime" >/dev/null; then services+=" den-xray"; fi ;;
+    esac
+    for service in $services; do
+        if den_svc_is_active "$service" >/dev/null 2>&1; then active=active; else active=inactive; fi
+        printf '%s: %s\n' "$service" "$active"
+    done
+}
+
+den_cmd_rules_update() {
+    den_update_rules || return 1
+    if [[ $role == client ]]; then
+        (den_svc_restart den-xray && den_svc_restart den-mosdns) 2>&1 | den_redact >&2
+    fi
+}
+
+install_role() {
+    local role='' choice endpoint='' user=main uuid='' path='' cert='' key='' token='' skip=0
+    local public='' host='' cp='' domain='' listen='' engine=auto fallback='' doh=true landing=0
+    local iface='' cidr='' dns=223.5.5.5,119.29.29.29 uri='' tag='' scope='' seen='|'
+    while (( $# )); do
+        case $1 in
+            --role=*) set -- --role "${1#*=}" "${@:2}" ;;
+        esac
+        [[ $seen != *"|$1|"* ]] || usage_error '重复参数'
+        seen="$seen$1|"
+        case $1 in
+            --skip-assets) skip=1; shift; continue ;;
+            --role) ;;
+            --domain|--listen-port|--connect-host|--connect-port|--public-port) landing=1 ;;
+            --engine) scope=${scope:-relay}; [[ $scope == relay ]] || usage_error '角色参数混用' ;;
+            --no-doh) doh=false; shift; continue ;;
+            --endpoint|--user|--uuid|--path|--cert|--key|--cf-token) scope=${scope:-server}; [[ $scope == server ]] || usage_error '角色参数混用' ;;
+            --lan-iface|--lan-cidr|--china-dns|--uri|--tag|--fallback-doh) scope=${scope:-client}; [[ $scope == client ]] || usage_error '角色参数混用' ;;
+            *) usage_error 'install 参数错误' ;;
+        esac
+        [[ $# -ge 2 && $2 != --* ]] || usage_error '缺少参数值'
+        [[ -n $2 || $1 == --role ]] || usage_error '缺少参数值'
+        case $1 in
+            --role) role=$2; [[ $role == server || $role == client || $role == landing || $role == relay ]] || usage_error '非法角色' ;;
+            --engine) engine=$2 ;; --fallback-doh) fallback=$2 ;;
+            --domain) domain=$2 ;; --listen-port) listen=$2 ;; --public-port) public=$2 ;;
+            --connect-host) host=$2 ;; --connect-port) cp=$2 ;;
+            --endpoint) endpoint=$2 ;; --user) user=$2 ;; --uuid) uuid=$2 ;; --path) path=$2 ;;
+            --cert) cert=$2 ;; --key) key=$2 ;; --cf-token) token=$2 ;;
+            --lan-iface) iface=$2 ;; --lan-cidr) cidr=$2 ;; --china-dns) dns=$2 ;;
+            --uri) uri=$2 ;; --tag) tag=$2 ;;
+        esac
+        shift 2
+    done
+    if [[ -z $role ]]; then
+        [[ -t 0 || ${DEN_FORCE_INTERACTIVE:-0} == 1 ]] || usage_error '非交互安装需要 --role'
+        printf '请选择角色：\n1) server\n2) client\n3) landing\n4) relay\n' >&2
+        IFS= read -r choice || [[ -n $choice ]] || usage_error '未选择角色'
+        case $choice in 1) role=server ;; 2) role=client ;; 3) role=landing ;; 4) role=relay ;; *) usage_error '非法角色' ;; esac
+    fi
+    den_check_platform || return 1
+    [[ $landing == 0 || $role == landing ]] || usage_error '仅 landing 可用'
+    [[ $doh == true || ( $role == client && -n $uri && -n $tag ) ]] || usage_error '--no-doh 需要 --uri 和 --tag'
+    if [[ $role == landing ]]; then
+        [[ $scope == server ]] || usage_error '非法角色参数组合，landing 需要 --cert 与 --key 或 --cf-token'
+        scope=landing
+        if [[ -n $domain ]]; then
+            [[ -z $endpoint && $domain != *:* ]] || usage_error '域名与端点冲突'
+            endpoint=$domain:${listen:-443}
+        elif [[ -n $listen ]]; then usage_error '--listen-port 需要 --domain'; fi
+    fi
+    [[ ${scope:-$role} == "$role" ]] || usage_error '角色参数错误'
+    if [[ $role == server || $role == landing ]]; then
+        [[ -n $endpoint ]] || usage_error "$role 需要 --endpoint"
+        [[ ( -n $token && -z $cert && -z $key ) || ( -z $token && -n $cert && -n $key ) ]] || usage_error '需要 --cert 与 --key 或 --cf-token'
+    elif [[ $role == client ]]; then
+        [[ -n $iface && -n $cidr ]] || usage_error 'client 需要 --lan-iface 和 --lan-cidr'
+        den_client_check_tproxy || return 1
+        [[ ( -z $uri && -z $tag ) || ( -n $uri && -n $tag ) ]] || usage_error '--uri 与 --tag 必须同时传入'
+    fi
+    den_state_path
+    den_change install
+}
+
+den_import_cert() (
+    local dest_cert dest_key
+    den_txn_lock || return 1
+    trap 'den_txn_unlock' EXIT
+    [[ ! -e $DEN_TXN_JOURNAL ]] && den_load_state "$role" || return 1
+    if [[ $role == relay || $role == client ]]; then
+        if [[ $role == relay ]]; then
+            dest_cert=$(jq -er '.relay.rproxyS | select(.enabled and .security=="tls") | .cert.certFile' "$state") || return 1
+            dest_key=$(jq -er '.relay.rproxyS | select(.enabled and .security=="tls") | .cert.keyFile' "$state") || return 1
+        else
+            dest_cert=$(jq -er '.client.fwd0 | select(.enabled) | .cert.certFile' "$state") || return 1
+            dest_key=$(jq -er '.client.fwd0 | select(.enabled) | .cert.keyFile' "$state") || return 1
+        fi
+        _den_cert_replace "$role" 1 "$1" "$2" "$dest_cert" "$dest_key"
+        return
+    fi
+    dest_cert=$(jq -er '.[.role].cert.certFile' "$state") || return 1
+    dest_key=$(jq -er '.[.role].cert.keyFile' "$state") || return 1
+    if [[ $role == landing && ! -f ${DEN_LANDING_XRAY_CONF:-$DEN_ETC_DIR/xray-landing.json} ]]; then
+        den_log_error '缺少落地配置，无法校验并重启'
+        return 1
+    fi
+    "den_${role}_cert_renew_hook" "$1" "$2" "$dest_cert" "$dest_key"
+)
+
+den_home_command() {
+    local cmd=$1 sub=${2:-} endpoint='' listen='' uuid='' security=tls domain='' host='' path='' user='' tag=''
+    local dir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl} prefix
+    (( $# >= 2 )) || usage_error '缺少操作'
+    shift 2
+    den_load_state || return 1
+    case $role:$cmd in
+        relay:rproxy|client:rproxy|client:fwd0) ;;
+        *) usage_error '当前角色不支持此命令' ;;
+    esac
+    prefix=den_${role}_$cmd
+    if [[ $cmd:$sub == fwd0:user ]]; then
+        (( $# )) || usage_error '缺少用户操作'
+        sub=user_$1
+        shift
+    fi
+    case $cmd:$sub in
+        rproxy:enable|fwd0:enable|rproxy:add)
+            while (( $# )); do
+                if [[ $1 != --* ]]; then
+                    pos[$n]=$1
+                    n=$((n+1))
+                    shift
+                    continue
+                fi
+                [[ -n ${2:-} && $2 != --* && $opts != *"|$1|"* ]] || usage_error '选项重复或缺值'
+                opts="$opts$1|"
+                case $role:$cmd:$sub:$1 in
+                    relay:rproxy:enable:--endpoint|client:rproxy:enable:--server) endpoint=$2 ;;
+                    relay:rproxy:enable:--listen-port|client:fwd0:enable:--listen-port) listen=$2 ;;
+                    relay:rproxy:enable:--public-port|client:fwd0:enable:--public-port) public=$2 ;;
+                    relay:rproxy:enable:--cert|client:fwd0:enable:--cert) cert=$2 ;;
+                    relay:rproxy:enable:--key|client:fwd0:enable:--key) key=$2 ;;
+                    *:rproxy:enable:--security) security=$2 ;;
+                    client:rproxy:enable:--sni) sni=$2 ;;
+                    *:enable:--uuid) uuid=$2 ;;
+                    client:fwd0:enable:--domain) domain=$2 ;;
+                    client:fwd0:enable:--public-host) host=$2 ;;
+                    client:fwd0:enable:--path) path=$2 ;;
+                    client:fwd0:enable:--user) user=$2 ;;
+                    *:rproxy:add:--proto) proto=$2 ;;
+                    *:rproxy:add:--tag) tag=$2 ;;
+                    *) usage_error '非法选项' ;;
+                esac
+                shift 2
+            done
+            if (( n )); then set -- "${pos[@]}"; fi ;;
+        fwd0:show)
+            if (( $# )) && [[ ${!#} == --qr ]]; then qr=1; set -- "${@:1:$#-1}"; fi ;;
+    esac
+    for arg in "$@"; do [[ $arg != --* ]] || usage_error '非法参数'; done
+    case $role:$cmd:$sub:$# in
+        *:rproxy:list:0|client:fwd0:user_list:0) "${prefix}_$sub" "$state" | den_redact; return ;;
+        relay:rproxy:show:0) den_relay_rproxy_show "$state"; return ;;
+        client:fwd0:show:[01])
+            if [[ $qr == 1 ]]; then set -- "$@" --qr; fi
+            den_client_fwd0_share_info "$state" "$@"; return ;;
+        relay:rproxy:add:2|client:rproxy:add:4) set -- "$@" "$proto" "$tag" ;;
+        *:rproxy:del:1|*:disable:0|client:fwd0:user_add:[12]|client:fwd0:user_del:1) ;;
+        relay:rproxy:enable:0)
+            if [[ -n $listen ]]; then
+                [[ -z $endpoint && $listen =~ ^[0-9]+$ ]] || usage_error '监听端口无效或重复'
+                endpoint=$listen
+            else
+                [[ $endpoint =~ [A-Za-z] ]] || usage_error '需要域名端点'
+            fi
+            [[ $security == tls || -z $cert ]] || usage_error '明文隧道无需证书'
+            [[ -n $uuid ]] || uuid=$(den_server_gen_uuid) || return 1
+            set -- "$endpoint" "$uuid" "$security" '' '' "$public" ;;
+        client:rproxy:enable:0)
+            [[ -n $endpoint && -n $uuid ]] || usage_error '需要服务端地址和 UUID'
+            set -- "$endpoint" "$uuid" "$security" "$sni" ;;
+        client:fwd0:enable:0)
+            [[ -n $domain && -n $host && -n $public ]] || usage_error '需要域名、公网地址和端口'
+            set -- "$domain" "$host" "$public" "$listen" "$path" "$user" "$uuid" ;;
+        *) usage_error '未知操作或参数错误' ;;
+    esac
+    [[ ( -z $cert && -z $key ) || ( -n $cert && -n $key ) ]] || usage_error '证书与私钥须成对提供'
+    den_check_platform && den_change "${prefix}_$sub" "$@"
+}
+
+den_main() {
+    local doh=true sni='' proto='' public='' cert='' key='' opts='|' pos=() n=0
+    local cmd=${1:-} sub=${2:-} role state primary=0 qr=0 arg
+    if [[ $# == 0 ]]; then
+        if [[ -t 0 || ${DEN_FORCE_INTERACTIVE:-0} == 1 ]] && den_load_state 2>/dev/null; then den_cmd_menu; else usage; fi
+        return
+    fi
+    shift
+    case $cmd in
+        install) install_role "$@"; return ;;
+        rproxy|fwd0) den_home_command "$cmd" "$@"; return ;;
+        user|node|rules|forward|cert) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
+        help|-h|--help|version|-v|--version|platform|menu|status|apply)
+            [[ $# == 0 ]] || usage_error '多余参数'; sub='' ;;
+        *) usage_error '未知命令' ;;
+    esac
+    case $cmd:$sub in
+        help:|-h:|--help:) usage; return ;;
+        version:|-v:|--version:) printf 'den %s\n' "$DEN_VERSION"; return ;;
+        platform:) den_check_platform || return 1
+            printf '%s\n' "DEN_OS=$DEN_OS" "DEN_OS_VERSION=$DEN_OS_VERSION" "DEN_ARCH=$DEN_ARCH" "DEN_INIT=$DEN_INIT" "DEN_PKG_MGR=$DEN_PKG_MGR"; return ;;
+        menu:) den_cmd_menu; return ;;
+        node:add|node:import|forward:add|cert:import)
+            while (( $# )); do
+                if [[ $1 == --* ]]; then
+                    [[ $opts != *"|$1|"* ]] || usage_error '重复选项'
+                    opts="$opts$1|"
+                    case $cmd:$1 in
+                        node:--primary) primary=1 ;;
+                        node:--no-doh) doh=false ;;
+                        node:--sni|forward:--proto|forward:--public-port|cert:--cert|cert:--key)
+                            [[ -n ${2:-} && $2 != --* ]] || usage_error '缺少选项值'
+                            case $1 in
+                                --sni) sni=$2 ;; --proto) proto=$2 ;; --public-port) public=$2 ;;
+                                --cert) cert=$2 ;; --key) key=$2 ;;
+                            esac
+                            shift ;;
+                        *) usage_error '非法选项' ;;
+                    esac
+                else pos[$n]=$1; n=$((n+1)); fi
+                shift
+            done
+            if (( n )); then set -- "${pos[@]}"; fi ;;
+        user:show) if [[ $# -gt 0 && ${!#} == --qr ]]; then qr=1; set -- "${@:1:$#-1}"; fi ;;
+    esac
+    for arg in "$@"; do [[ $arg != --* ]] || usage_error '非法参数'; done
+    case $cmd:$sub:$# in
+        user:list:0|user:add:[12]|user:del:1|user:show:[01])
+            den_load_state || return 1
+            [[ $role == server || $role == landing ]] || return 1 ;;
+        cert:import:0) den_load_state || return 1 ;;
+        forward:list:0|forward:add:4|forward:del:1|forward:refresh:0) den_load_state relay || return 1 ;;
+        node:list:0|node:import:2|node:add:[45]|node:use:1|node:del:[12]|node:ping:1) den_load_state client || return 1 ;;
+        status::0|apply::0|rules:update:0) den_load_state || return 1 ;;
+        *) usage_error '未知命令或参数错误' ;;
+    esac
+    case $cmd:$sub in
+        forward:list) den_relay_forward_list "$state" | den_redact ;;
+        user:list) "den_${role}_user_list" "$state" | den_redact ;;
+        user:show) if [[ $qr == 1 ]]; then set -- "$@" --qr; fi; "den_${role}_share_info" "$state" "$@" ;;
+        node:list) den_client_node_list "$state" | den_redact ;;
+        node:ping) den_client_node_ping "$state" "$1" ;;
+        *) den_check_platform || return 1
+            case $cmd:$sub in
+                cert:import)
+                    [[ -n $cert && -n $key ]] || usage_error '需要证书及私钥'
+                    den_import_cert "$cert" "$key" 2>&1 | den_redact >&2 ;;
+                forward:add) den_change den_relay_forward_add "$@" "$proto" "$public" ;;
+                forward:del) den_change den_relay_forward_del "$1" ;;
+                forward:refresh) den_relay_forward_refresh "$state" 2>&1 | den_redact >&2 ;;
+                status:) den_cmd_status | den_redact ;;
+                apply:) den_cmd_apply ;;
+                rules:update) [[ $role == client || $role == server ]] && den_cmd_rules_update ;;
+                user:add) den_cmd_user_add "$@" ;;
+                user:del) den_cmd_user_del "$@" ;;
+                node:import) den_cmd_node_import "$@" "$primary" ;;
+                node:add) den_cmd_node_add "$1" "$2" "$3" "$4" "${5:-}" "$primary" ;;
+                node:use) den_cmd_node_use "$@" ;;
+                node:del) den_cmd_node_del "$@" ;;
+            esac ;;
+    esac
+}
+
+den_main "$@"
+

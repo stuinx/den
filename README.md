@@ -1,0 +1,145 @@
+# den
+
+纯 Bash（兼容 Bash 3.2+）编排的四角色代理与内网穿透工具。单一入口 `./den`，终端菜单与 CLI 共用同一套校验、事务渲染、原子切换与回滚逻辑，无 Web UI。
+
+- 设计文档：[第一阶段设计](docs/DESIGN.md)｜[第二阶段设计](docs/DESIGN-PHASE2.md)
+
+## 拓扑与协议
+
+```text
+在外手机 / 电脑
+  ↓ VLESS + XHTTP + TLS（默认 tcp 映射）
+1. 国内公网 NAT（非特权 LXC，relay / RproxyS）
+  ↕ Xray 反向隧道（VLESS + TCP，默认 tls，显式可选 none）
+2. 家里 Client（旁路网关 VM，client + RproxyC + FWD0）← 局域网终端
+  ├─ 家里私网 / 国内域名与 IP → 家里宽带直连
+  └─ 国外流量 → 当前主节点
+       ↓
+3. HK 等三网优化 NAT（非特权 LXC，relay L4 转发）
+       ↓
+4. 落地节点（VPS / 128MB 非特权 LXC，landing 或 server）
+       ↓
+     外网
+```
+
+- **对外代理协议统一**：`server`、`landing`、`FWD0` 均使用 `VLESS + XHTTP + TLS`（底层纯 TCP，NAT 转发/映射默认 `tcp`）。
+- **内部反向隧道**：仅 `RproxyS <-> RproxyC` 使用纯用户态 `Xray VLESS + TCP`（默认 `tls`，可选 `none`），无需 WireGuard 或 `NET_ADMIN`。
+- **防 DNS 泄露**：`client` 切到标准 `server` 主节点时仅查该节点 `/dq`；切到 `landing`（无 `/dq`）时优先借用列表中首个标准 `server` 的 `/dq`，完全没有标准 `server` 时才经回环 `socks-dns` 走当前主节点访问公共 DoH（默认 `https://1.1.1.1/dns-query`）。上游故障均 `reject 2`，不回查国内 DNS，也不直连。
+
+## 支持环境与固定组件
+
+- **系统**：Debian 13（`systemd`）、Alpine 3.22（`OpenRC`，需先装 Bash），`amd64` / `arm64`。
+- **固定版本**（均核对 SHA256，支持离线包与镜像回退）：`xray v26.11.9`、`mosdns v5.3.4`、`acme.sh 3.1.8`、Loyalsoldier `v2ray-rules-dat`（`geosite.dat` / `geoip.dat` / `direct-list.txt`）与 `cn.txt`。
+- **状态源**：唯一声明式状态 `/etc/den/state.json`（`schemaVersion: 1`），私钥、证书、状态与含 UUID 配置均按 `0600` 权限管理（`server` 下供 Nginx 读取的证书按系统读权配置）。
+
+## 四角色快速上手
+
+### 1. 标准服务端 `server`（Nginx + XHTTP + `/dq` DoH + 伪装站）
+
+```bash
+./den install --role server --endpoint srv.example.com:443 \
+  --cf-token "<CF_TOKEN>" --user main
+# 或导入已有证书：
+./den install --role server --endpoint srv.example.com:24443 \
+  --cert /path/fullchain.pem --key /path/privkey.pem --user main
+
+./den user list
+./den user add guest
+./den user show guest --qr
+./den user del guest
+./den cert import --cert /path/fullchain.pem --key /path/privkey.pem
+```
+
+### 2. 精简落地 `landing`（无 Nginx/mosdns，适合 128MB 非特权 LXC）
+
+```bash
+./den install --role landing --domain land.example.com \
+  --listen-port 14443 --public-port 24443 \
+  --connect-host relay.example.com --connect-port 30443 \
+  --cert /path/fullchain.pem --key /path/privkey.pem --user main
+
+./den user show main --qr
+./den cert import --cert /path/fullchain.pem --key /path/privkey.pem
+```
+
+### 3. 中转与穿透服务端 `relay`（L4 转发 + `RproxyS` 可共存）
+
+默认引擎策略 `auto`：优先 `nftables`（自有表 `inet den_relay`，零额外常驻内存，域名目标 5 分钟定时刷新），无权限时自动回退至 `xray dokodemo-door`。
+
+```bash
+./den install --role relay --engine auto
+
+# L4 端口转发（默认 --proto tcp）
+./den forward add to-land 30443 192.0.2.10 24443 --proto tcp
+./den forward list
+./den forward refresh
+./den forward del to-land
+
+# 内网穿透服务端（默认 --security tls，可选 none）
+./den rproxy enable --endpoint r.example.com:20443 \
+  --uuid "<UUID>" --security tls \
+  --cert /path/fullchain.pem --key /path/privkey.pem
+./den rproxy add home-fwd0 21443 --proto tcp
+./den rproxy add home-lan 22280 --proto tcp
+./den rproxy show
+./den rproxy list
+```
+
+### 4. 家里旁路网关 `client`（仅 VM，强制 TPROXY + `RproxyC` + `FWD0`）
+
+```bash
+./den install --role client --lan-iface eth0 --lan-cidr 10.0.0.0/24 \
+  --china-dns 223.5.5.5,119.29.29.29
+
+# 节点管理（落地或经中转节点加 --no-doh）
+./den node import hk-to-dec "vless://..." --no-doh --primary
+./den node add std1 srv.example.com:24443 "<UUID>" /path
+./den node list
+./den node ping hk-to-dec
+./den node use std1
+./den node del hk-to-dec std1
+
+# 回家代理 FWD0（固定 VLESS + XHTTP + TLS）
+./den fwd0 enable --domain home.example.com \
+  --public-host 192.0.2.20 --public-port 21443 --listen-port 18443 \
+  --cert /path/fullchain.pem --key /path/privkey.pem --user outside
+./den fwd0 user add phone
+./den fwd0 show phone --qr
+
+# 内网穿透客户端 RproxyC
+./den rproxy enable --server 192.0.2.20:20443 \
+  --uuid "<UUID>" --security tls --sni r.example.com
+./den rproxy add home-fwd0 21443 127.0.0.1 18443 --proto tcp
+./den rproxy add home-lan 22280 10.0.0.50 8080 --proto tcp
+```
+
+### 通用命令与终端菜单
+
+```bash
+./den menu      # 四角色交互式菜单（与 CLI 共用执行与回滚路径）
+./den status    # 角色、引擎、隧道、FWD0、主节点与国外 DNS 模式
+./den apply     # 重新渲染、校验并原子生效当前状态
+./den rules update
+```
+
+## 离线包与镜像
+
+安装前可通过环境变量指定本地离线资产目录或镜像前缀（所有来源均校验可信 SHA256）：
+
+```bash
+DEN_OFFLINE_DIR=/opt/den-offline ./den install --role ...
+DEN_MIRRORS="https://mirror.example.com/" ./den install --role ...
+```
+
+## 单元测试
+
+仓库共 9 套离线测试（878 项断言，兼容 macOS Bash 3.2、Debian 13、Alpine 3.22）：
+
+```bash
+bash -n den lib/*.sh tests/*.sh
+for t in tests/test_step1.sh tests/test_step2.sh tests/test_step3.sh \
+         tests/test_step4.sh tests/test_step5.sh tests/test_step6.sh \
+         tests/test_m1.sh tests/test_m2.sh tests/test_m3.sh; do
+    bash "$t"
+done
+```
