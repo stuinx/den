@@ -299,32 +299,7 @@ den_menu_ensure_nginx() {
     fi
 }
 
-den_menu_ensure_acme() {
-    local domain=${1:-} stage url
-    if [[ -n ${DEN_ACME_BIN:-} ]]; then return 0; fi
-    if command -v acme.sh >/dev/null 2>&1; then return 0; fi
-    if [[ -x /root/.acme.sh/acme.sh ]]; then
-        DEN_ACME_BIN=/root/.acme.sh/acme.sh
-        export DEN_ACME_BIN
-        return 0
-    fi
-    if [[ -n ${DEN_SVC_RUNNER:-} ]]; then return 0; fi
-    den_log_info "未检测到 acme.sh，正在安装官方 acme.sh ${DEN_ACME_VERSION}..."
-    umask 077
-    stage=$(mktemp -d "${TMPDIR:-/tmp}/den-acme.XXXXXXXX") || return 1
-    url="${DEN_MIRROR_PREFIX:-}https://github.com/acmesh-official/acme.sh/archive/refs/tags/${DEN_ACME_VERSION}.tar.gz"
-    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$url" -o "$stage/acme.tar.gz" ||
-        ! tar -xzf "$stage/acme.tar.gz" -C "$stage" --strip-components=1 ||
-        ! (cd "$stage" && ./acme.sh --install -m "admin@${domain#*.}" >/dev/null 2>&1); then
-        rm -rf "$stage"
-        den_log_error 'acme.sh 自动安装失败，请检查网络或设置 DEN_MIRROR_PREFIX'
-        return 1
-    fi
-    rm -rf "$stage"
-    /root/.acme.sh/acme.sh --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
-    DEN_ACME_BIN=/root/.acme.sh/acme.sh
-    export DEN_ACME_BIN
-}
+den_menu_ensure_acme() { den_ensure_acme "$@"; }
 
 den_menu_install_wizard() {
     local skip_opt=() choice endpoint cert_mode token cert key user domain listen public host cp

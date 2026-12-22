@@ -107,7 +107,7 @@ check grep -Fxq 'first|*|srv.example.com|https://srv.example.com/dq' out
 check clean out
 switched() {
     jq -e '.client.primaryTag=="second"' "$state" >/dev/null &&
-        jq -e '.routing.rules[-1].outboundTag=="second"' "$DEN_CLIENT_XRAY_CONF" >/dev/null &&
+        jq -e '.routing.rules[-1].balancerTag=="proxy-failover" and .routing.balancers[0].selector==["second"] and .routing.balancers[0].fallbackTag=="first"' "$DEN_CLIENT_XRAY_CONF" >/dev/null &&
         grep -Fq https://b.example:8443/dq "$DEN_CLIENT_MOSDNS_CONF" &&
         grep -q 'restart den-xray' services && grep -q 'restart den-mosdns' services
 }

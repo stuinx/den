@@ -138,11 +138,17 @@ DEN_MIRROR_PREFIX="https://mirror.example.com/" \
 ### 通用命令与终端菜单
 
 ```bash
-./den menu      # 四角色交互式菜单（与 CLI 共用执行与回滚路径）
-./den status    # 角色、引擎、隧道、FWD0、主节点与国外 DNS 模式
-./den apply     # 重新渲染、校验并原子生效当前状态
-./den rules update
+./den menu              # 四角色交互式菜单（与 CLI 共用执行与回滚路径）
+./den status            # 角色、引擎、隧道、FWD0、主节点、故障转移与国外 DNS 模式
+./den apply             # 重新渲染、校验并原子生效当前状态
+./den rules update      # 更新分流规则
+./den update            # 从 GitHub 原子更新程序（保留 /etc/den 配置）
+./den uninstall --yes   # 卸载并清理 den 服务、规则与配置（不动 /root/.acme.sh）
 ```
+
+> `client` 配置 2 个及以上节点时自动启用 Xray `observatory` 健康探测（`30s` 并发探测 `generate_204`）与 `leastPing` 故障转移：2 节点时严格主节点优先，故障回退备节点；3+ 节点时自动选取可用低延迟节点。
+
+> 签发证书时自动检测 `PATH` 与 `/root/.acme.sh/acme.sh`，缺失则自动安装官方 `acme.sh` 并设默认 CA 为 Let's Encrypt。
 
 ## 离线包与镜像
 
@@ -155,13 +161,13 @@ DEN_MIRRORS="https://mirror.example.com/" ./den install --role ...
 
 ## 单元测试
 
-仓库共 9 套离线测试（878 项断言，兼容 macOS Bash 3.2、Debian 13、Alpine 3.22）：
+仓库共 10 套离线测试（兼容 macOS Bash 3.2、Debian 13、Alpine 3.22）：
 
 ```bash
-bash -n den lib/*.sh tests/*.sh
+bash -n den lib/*.sh tests/*.sh && /bin/sh -n install.sh
 for t in tests/test_step1.sh tests/test_step2.sh tests/test_step3.sh \
          tests/test_step4.sh tests/test_step5.sh tests/test_step6.sh \
-         tests/test_m1.sh tests/test_m2.sh tests/test_m3.sh; do
+         tests/test_m1.sh tests/test_m2.sh tests/test_m3.sh tests/test_m4.sh; do
     bash "$t"
 done
 ```

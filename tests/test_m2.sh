@@ -145,7 +145,7 @@ check cli node add orig n.example "$uuid" /proxy --no-doh
 jq '.client |= (.nodes[0] as $n | .nodes=[["socks-dns","bridge","rproxy-bridge","rproxy-map-home","fwd0"][] as $t | $n+{tag:$t}] | .primaryTag="bridge")' "$s" >legacy
 mkdir stage
 check den_client_render legacy stage stage/manifest
-check jq -e '.routing.rules as $r | $r[0].outboundTag=="bridge" and $r[0].inboundTag==[.inbounds[-1].tag] and
+check jq -e '.routing.rules as $r | $r[0].balancerTag=="proxy-failover" and $r[0].inboundTag==[.inbounds[-1].tag] and
     $r[0].inboundTag!=["socks-dns"] and $r[1].inboundTag==[.outbounds[-2].settings.reverse.tag] and
     $r[1].inboundTag!=["bridge"] and $r[1].outboundTag==.outbounds[-1].tag and $r[2].outboundTag=="block" and
     .outbounds[-2].tag!="rproxy-bridge" and .outbounds[-1].tag!="rproxy-map-home" and .inbounds[1].tag!="fwd0"' stage/xray-client.json

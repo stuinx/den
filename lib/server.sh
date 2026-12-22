@@ -297,6 +297,33 @@ den_server_save_cf_token() (
     printf "CF_Token='%s'\n" "$1" > "$tmp" && chmod 0600 "$tmp" && mv -f "$tmp" "$file"
 )
 
+den_ensure_acme() {
+    local domain=${1:-} acme_home=${DEN_ACME_HOME:-/root/.acme.sh} stage url
+    if [[ -n ${DEN_ACME_BIN:-} ]]; then return 0; fi
+    if command -v acme.sh >/dev/null 2>&1; then return 0; fi
+    if [[ -x $acme_home/acme.sh ]]; then
+        DEN_ACME_BIN=$acme_home/acme.sh
+        export DEN_ACME_BIN
+        return 0
+    fi
+    if [[ -n ${DEN_SVC_RUNNER:-} ]]; then return 0; fi
+    den_log_info "未检测到 acme.sh，正在安装官方 acme.sh ${DEN_ACME_VERSION:-3.1.8}..."
+    umask 077
+    stage=$(mktemp -d "${TMPDIR:-/tmp}/den-acme-get.XXXXXXXX") || return 1
+    url="${DEN_MIRROR_PREFIX:-}https://github.com/acmesh-official/acme.sh/archive/refs/tags/${DEN_ACME_VERSION:-3.1.8}.tar.gz"
+    if ! curl -fsSL --retry 2 --connect-timeout 15 --max-time 60 "$url" -o "$stage/acme.tar.gz" ||
+        ! tar -xzf "$stage/acme.tar.gz" -C "$stage" --strip-components=1 ||
+        ! (cd "$stage" && ./acme.sh --install -m "admin@${domain#*.}" >/dev/null 2>&1); then
+        rm -rf "$stage"
+        den_log_error 'acme.sh 自动安装失败，请检查网络或设置 DEN_MIRROR_PREFIX'
+        return 1
+    fi
+    rm -rf "$stage"
+    "$acme_home/acme.sh" --set-default-ca --server letsencrypt >/dev/null 2>&1 || true
+    DEN_ACME_BIN=$acme_home/acme.sh
+    export DEN_ACME_BIN
+}
+
 den_server_cert_issue() { _den_cert_issue server "$@"; }
 
 _den_cert_issue() (
@@ -304,7 +331,9 @@ _den_cert_issue() (
     shift
     set +x
     umask 077
-    local domain=$1 file=$2 dir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl} acme=${DEN_ACME_BIN:-acme.sh}
+    local domain=$1 file=$2 dir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl}
+    den_ensure_acme "$domain" || return 1
+    local acme=${DEN_ACME_BIN:-acme.sh}
     local cert=${3:-$dir/fullchain.pem} key=${4:-$dir/privkey.pem} line lib hook CF_Token
     [[ $domain != *:* && -f $file && ! -L $file && $(_den_file_mode "$file") == 600 ]] &&
         den_server_parse_endpoint "$domain" >/dev/null || return 1

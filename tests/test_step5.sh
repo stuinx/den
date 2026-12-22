@@ -97,6 +97,10 @@ n=$DEN_CLIENT_NFT_CONF
 for DEN_INIT in systemd openrc; do
     suffix=''
     if [[ $DEN_INIT == systemd ]]; then suffix=.service; fi
+    check apply one
+    check jq -e '[.outbounds[].tag]==["a","direct","block"] and
+        (.observatory|not) and (.routing.balancers|not) and
+        .routing.rules[-1].outboundTag=="a"' "$x" >/dev/null
     check apply two
     for service in den-xray den-mosdns den-tproxy; do
         unit=$tmp/$DEN_INIT/$service$suffix
@@ -114,12 +118,17 @@ for DEN_INIT in systemd openrc; do
     check jq -e '(.inbounds|length)==1 and (.inbounds[0]|.protocol=="dokodemo-door" and
         .settings.network=="tcp,udp" and .sniffing.enabled and .sniffing.destOverride==["http","tls","quic"] and
         .streamSettings.sockopt.tproxy=="tproxy" and .port==12345) and
-        [.outbounds[].tag]==["a","direct","block"] and
-        all(.outbounds[:2][]; .streamSettings.sockopt.mark==255) and
+        [.outbounds[].tag]==["a","b","direct","block"] and
+        all(.outbounds[:3][]; .streamSettings.sockopt.mark==255) and
+        .observatory.subjectSelector==["a","b"] and
+        .observatory.probeURL=="https://www.gstatic.com/generate_204" and
+        .observatory.probeInterval=="30s" and
+        .observatory.enableConcurrency==true and
         .routing.domainStrategy=="IPIfNonMatch" and
-        [.routing.rules[].outboundTag]==["direct","direct","direct","a"] and
+        [.routing.rules[:3][].outboundTag]==["direct","direct","direct"] and
+        .routing.rules[-1].balancerTag=="proxy-failover" and
+        .routing.balancers==[{tag:"proxy-failover",selector:["a"],strategy:{type:"leastPing"},fallbackTag:"b"}] and
         [.routing.rules[]|.ip[]?,.domain[]?]==["geoip:private","geosite:cn","geoip:cn"]' "$x" >/dev/null
-    check reject grep -E 'observatory|burstObservatory|balancers|RoutingService|"api"' "$x"
     check grep -Fq direct-list.txt "$m"
     check grep -Fq https://a.example/dq "$m"
     check reject grep -F b.example "$m"
@@ -150,7 +159,10 @@ $final_main"
     done
     check apply switched
     check cmp switched "$DEN_STATE_FILE"
-    check jq -e '.outbounds[0].tag=="b" and .routing.rules[-1].outboundTag=="b" and
+    check jq -e '.outbounds[0].tag=="b" and .outbounds[1].tag=="a" and
+       .routing.rules[-1].balancerTag=="proxy-failover" and
+       .routing.balancers[0].selector==["b"] and
+       .routing.balancers[0].fallbackTag=="a" and
        .outbounds[0].streamSettings.tlsSettings.serverName=="edge.example"' "$x" >/dev/null
     check grep -Fq https://b.example:8443/dq "$m"
     check reject grep -F a.example "$m"

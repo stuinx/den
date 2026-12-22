@@ -12,7 +12,7 @@ for module in state txn assets server landing relay client menu; do source "$lib
 
 usage() {
     cat <<'EOF'
-用法：den help | version | platform | menu | status | apply | rules update
+用法：den help | version | platform | menu | status | apply | rules update | update | uninstall [--yes]
   den install --wizard [--skip-assets]
   den install [--role server] --endpoint domain[:port] (--cert file --key file | --cf-token token) [--user id] [--uuid uuid] [--path path] [--skip-assets]
   den install [--role client] --lan-iface iface --lan-cidr cidr [--china-dns csv] [--uri uri --tag tag [--no-doh]] [--fallback-doh url] [--skip-assets]
@@ -298,7 +298,7 @@ den_cmd_status() {
     printf '角色: %s\n平台: %s %s %s %s\n' "$role" "$DEN_OS" "$DEN_OS_VERSION" "$DEN_ARCH" "$DEN_INIT"
     case $role in
         client)
-            jq -r '.client | "主节点: \(.primaryTag)\n节点数: \(.nodes|length)"' "$state" || return 1
+            jq -r '.client | "主节点: \(.primaryTag)\n节点数: \(.nodes|length)\n自动故障转移: \(if (.nodes|length)>=2 then "observatory (\(.nodes|length) 节点)" else "off (单节点)" end)"' "$state" || return 1
             jq -r '.client |
                 "RproxyC: \(if .rproxyC.enabled then "\(.rproxyC.serverHost):\(.rproxyC.serverPort) \(.rproxyC.security) 映射数 \(.rproxyC.mappings|length)" else "off" end)",
                 "FWD0: \(if .fwd0.enabled then "\(.fwd0.listenPort) -> \(.fwd0.publicHost):\(.fwd0.publicPort) TLS 用户数 \(.fwd0.users|length)" else "off" end)"' "$state" || return 1
@@ -433,6 +433,126 @@ den_import_cert() (
     "den_${role}_cert_renew_hook" "$1" "$2" "$dest_cert" "$dest_key"
 )
 
+den_cmd_update() (
+    den_require_root
+    if [[ -n ${DEN_UPDATE_CMD:-} ]]; then "$DEN_UPDATE_CMD"; return; fi
+    local install_dir=${DEN_INSTALL_DIR:-/opt/den} bin_link=${DEN_BIN_LINK:-/usr/local/bin/den}
+    local lib_link=${DEN_LIB_LINK:-/usr/local/lib/den} tmp url parent stage backup
+    url=${DEN_UPDATE_ARCHIVE_URL:-${DEN_MIRROR_PREFIX:-}https://github.com/${DEN_REPO:-stuinx/den}/archive/refs/heads/${DEN_REF:-main}.tar.gz}
+    tmp=$(mktemp -d "${TMPDIR:-/tmp}/den-update.XXXXXXXX") || return 1
+    trap 'rm -rf "$tmp"' EXIT
+    if [[ -n ${DEN_UPDATE_ARCHIVE_FILE:-} ]]; then
+        [[ -f $DEN_UPDATE_ARCHIVE_FILE ]] || den_die "离线更新包不存在: $DEN_UPDATE_ARCHIVE_FILE"
+        cp "$DEN_UPDATE_ARCHIVE_FILE" "$tmp/den.tar.gz" || return 1
+    elif command -v curl >/dev/null 2>&1; then
+        curl -fsSL "$url" -o "$tmp/den.tar.gz" || den_die '下载更新包失败'
+    elif command -v wget >/dev/null 2>&1; then
+        wget -qO "$tmp/den.tar.gz" "$url" || den_die '下载更新包失败'
+    else
+        den_die '需要 curl 或 wget'
+    fi
+    mkdir -p "$tmp/src" && tar -xzf "$tmp/den.tar.gz" -C "$tmp/src" --strip-components=1 || return 1
+    [[ -f $tmp/src/den && -f $tmp/src/lib/common.sh ]] || den_die '更新包缺少 den 或 lib/common.sh'
+    parent=$(dirname "$install_dir")
+    mkdir -p "$parent" "$(dirname "$bin_link")" "$(dirname "$lib_link")" || return 1
+    stage=$(mktemp -d "$parent/.den-stage.XXXXXXXX") || return 1
+    cp -R "$tmp/src/." "$stage/" && chmod 755 "$stage/den" || { rm -rf "$stage"; return 1; }
+    if [[ -d $install_dir ]]; then
+        backup="$install_dir.bak.$$"
+        mv "$install_dir" "$backup" || { rm -rf "$stage"; return 1; }
+        if mv "$stage" "$install_dir"; then
+            rm -rf "$backup"
+        else
+            mv "$backup" "$install_dir"
+            rm -rf "$stage"
+            den_die "替换 $install_dir 失败，已恢复旧目录"
+        fi
+    else
+        mv "$stage" "$install_dir" || { rm -rf "$stage"; return 1; }
+    fi
+    ln -sf "$install_dir/den" "$bin_link" && ln -sfn "$install_dir/lib" "$lib_link" || return 1
+    printf '已更新至 %s (%s)\n' "$("$bin_link" version)" "$install_dir"
+)
+
+den_cmd_uninstall() (
+    den_require_root
+    local yes=0 answer=''
+    case $# in
+        0) ;;
+        1) [[ $1 == --yes ]] || usage_error 'uninstall 参数错误'; yes=1 ;;
+        *) usage_error 'uninstall 参数错误' ;;
+    esac
+    if [[ $yes == 0 ]]; then
+        if [[ -t 0 || ${DEN_FORCE_INTERACTIVE:-0} == 1 ]]; then
+            printf '确认卸载 den 并清理其配置与服务？(y/N): ' >&2
+            IFS= read -r answer || return 1
+            [[ $answer == [yY] ]] || { den_log_info '已取消卸载'; return 0; }
+        else
+            den_die '非交互卸载需要 --yes'
+        fi
+    fi
+    if den_detect_os >/dev/null 2>&1; then den_detect_init >/dev/null 2>&1 || true; fi
+    local svc tproxy_sh=${DEN_CLIENT_TPROXY_SCRIPT:-$DEN_ETC_DIR/tproxy-route.sh}
+    local relay_sh=${DEN_RELAY_NFT_SCRIPT:-$DEN_ETC_DIR/relay-nft.sh} nft=${DEN_NFT_BIN:-nft}
+    local cron=${DEN_RELAY_CRON_FILE:-/etc/crontabs/root} nginx_conf=${DEN_NGINX_CONF:-/etc/nginx/conf.d/den.conf}
+    local install_dir=${DEN_INSTALL_DIR:-/opt/den} bin_link=${DEN_BIN_LINK:-/usr/local/bin/den}
+    local lib_link=${DEN_LIB_LINK:-/usr/local/lib/den} dir unit sys_file removed_nginx=0 tmp_cron
+    for svc in den-tproxy den-relay-dns.timer den-relay-nft den-xray den-mosdns; do
+        if [[ -n ${DEN_INIT:-} ]]; then
+            den_svc_stop "$svc" >/dev/null 2>&1 || true
+            den_svc_disable "$svc" >/dev/null 2>&1 || true
+        fi
+    done
+    if [[ -x $tproxy_sh ]]; then "$tproxy_sh" stop >/dev/null 2>&1 || true; fi
+    "$nft" delete table inet den_tproxy >/dev/null 2>&1 || true
+    if [[ -x $relay_sh ]]; then "$relay_sh" stop >/dev/null 2>&1 || true; fi
+    "$nft" delete table inet den_relay >/dev/null 2>&1 || true
+    if [[ -f $cron ]] && grep -qx '# den-relay-dns begin' "$cron"; then
+        tmp_cron=$(mktemp "${TMPDIR:-/tmp}/den-cron.XXXXXXXX") || return 1
+        if awk '/^# den-relay-dns begin$/ {skip=1; next} /^# den-relay-dns end$/ {skip=0; next} !skip {print}' "$cron" > "$tmp_cron"; then
+            den_atomic_write_file "$cron" "$tmp_cron" 0600 || true
+        fi
+        rm -f "$tmp_cron"
+    fi
+    for dir in \
+        "${DEN_SERVER_UNIT_DIR_SYSTEMD:-/etc/systemd/system}" \
+        "${DEN_LANDING_UNIT_DIR_SYSTEMD:-/etc/systemd/system}" \
+        "${DEN_RELAY_UNIT_DIR_SYSTEMD:-/etc/systemd/system}" \
+        "${DEN_CLIENT_UNIT_DIR_SYSTEMD:-/etc/systemd/system}"; do
+        for unit in den-xray.service den-mosdns.service den-tproxy.service den-relay-nft.service den-relay-dns.service den-relay-dns.timer; do
+            rm -f "$dir/$unit"
+        done
+    done
+    for dir in \
+        "${DEN_SERVER_UNIT_DIR_OPENRC:-/etc/init.d}" \
+        "${DEN_LANDING_UNIT_DIR_OPENRC:-/etc/init.d}" \
+        "${DEN_RELAY_UNIT_DIR_OPENRC:-/etc/init.d}" \
+        "${DEN_CLIENT_UNIT_DIR_OPENRC:-/etc/init.d}"; do
+        for unit in den-xray den-mosdns den-tproxy den-relay-nft; do
+            rm -f "$dir/$unit"
+        done
+    done
+    if [[ -n ${DEN_INIT:-} ]]; then den_svc_daemon_reload >/dev/null 2>&1 || true; fi
+    for sys_file in \
+        "${DEN_SERVER_SYSCTL_CONF:-/etc/sysctl.d/99-den-bbr.conf}" \
+        "${DEN_LANDING_SYSCTL_CONF:-/etc/sysctl.d/99-den-bbr.conf}" \
+        "${DEN_RELAY_SYSCTL_CONF:-/etc/sysctl.d/99-den-relay.conf}" \
+        "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}"; do
+        rm -f "$sys_file"
+    done
+    if [[ -f $nginx_conf ]]; then
+        rm -f "$nginx_conf" && removed_nginx=1
+    fi
+    if [[ $removed_nginx == 1 && -n ${DEN_INIT:-} ]] && den_svc_is_active nginx >/dev/null 2>&1; then
+        "${DEN_NGINX_BIN:-nginx}" -t >/dev/null 2>&1 && den_svc_reload nginx >/dev/null 2>&1 || true
+    fi
+    if [[ -n ${DEN_ETC_DIR:-} && $DEN_ETC_DIR != / ]]; then rm -rf "$DEN_ETC_DIR"; fi
+    if [[ -n ${DEN_RUN_DIR:-} && $DEN_RUN_DIR != / ]]; then rm -rf "$DEN_RUN_DIR"; fi
+    rm -f "$bin_link" "$lib_link"
+    if [[ -n $install_dir && $install_dir != / && -d $install_dir ]]; then rm -rf "$install_dir"; fi
+    printf '已卸载 den（未动 /root/.acme.sh 与其他 Nginx 配置）\n'
+)
+
 den_home_command() {
     local cmd=$1 sub=${2:-} endpoint='' listen='' uuid='' security=tls domain='' host='' path='' user='' tag=''
     local dir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl} prefix
@@ -524,6 +644,8 @@ den_main() {
     shift
     case $cmd in
         install) install_role "$@"; return ;;
+        update) [[ $# == 0 ]] || usage_error '多余参数'; den_cmd_update; return ;;
+        uninstall) den_cmd_uninstall "$@"; return ;;
         rproxy|fwd0) den_home_command "$cmd" "$@"; return ;;
         user|node|rules|forward|cert) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
         help|-h|--help|version|-v|--version|platform|menu|status|apply)

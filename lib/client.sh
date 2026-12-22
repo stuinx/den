@@ -232,30 +232,43 @@ den_client_render() (
             i=$((i+1))
         done
     fi
-    jq --arg st "$st" --argjson sp "$sp" --argjson port "$port" --argjson mark "$((mark))" --argjson node "${primary:-null}" '
+    jq --arg st "$st" --argjson sp "$sp" --argjson port "$port" --argjson mark "$((mark))" '
         .client | [.nodes[].tag] as $taken |
         def unique_tag($base):
             def pick($n): (if $n==0 then $base else "den-"+$base+"_"+($n|tostring) end) as $t |
                 if ($taken|index($t))==null then $t else pick($n+1) end;
             pick(0);
-        .rproxyC as $r | .fwd0 as $f |
-        (if .nodes==[] then "block" else .primaryTag end) as $target |
-        {inbounds:[{listen:"0.0.0.0",port:$port,protocol:"dokodemo-door",
-          settings:{network:"tcp,udp",followRedirect:true},
-          sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true},
-          streamSettings:{sockopt:{tproxy:"tproxy"}}}],
-         outbounds:((if $node==null then [] else [{
-          tag:$node.tag,protocol:"vless",settings:{vnext:[{address:$node.domain,port:$node.port,
-          users:[{id:$node.uuid,encryption:"none"}]}]},streamSettings:{network:"xhttp",
-          security:"tls",tlsSettings:{serverName:$node.sni},xhttpSettings:{path:$node.path},sockopt:{mark:$mark}}}]
-          end)+[{tag:"direct",protocol:"freedom",streamSettings:{sockopt:{mark:$mark}}} +
-          (if $f.enabled then {settings:{finalRules:[{ip:["127.0.0.0/8","::1/128"],action:"block"},{action:"allow"}]}} else {} end),
-          {tag:"block",protocol:"blackhole"}]),
-         routing:{domainStrategy:"IPIfNonMatch",rules:[
-          {type:"field",ip:["geoip:private"],outboundTag:"direct"},
-          {type:"field",domain:["geosite:cn"],outboundTag:"direct"},
-          {type:"field",ip:["geoip:cn"],outboundTag:"direct"},
-          {type:"field",network:"tcp,udp",outboundTag:$target}]}} |
+        def node_outbound($n):
+            {tag:$n.tag,protocol:"vless",settings:{vnext:[{address:$n.domain,port:$n.port,
+             users:[{id:$n.uuid,encryption:"none"}]}]},streamSettings:{network:"xhttp",
+             security:"tls",tlsSettings:{serverName:$n.sni},xhttpSettings:{path:$n.path},sockopt:{mark:$mark}}};
+        .rproxyC as $r | .fwd0 as $f | .primaryTag as $pt |
+        ([(.nodes[]|select(.tag==$pt)), (.nodes[]|select(.tag!=$pt))]) as $ordered |
+        ($ordered|length) as $nc |
+        unique_tag("proxy-failover") as $bal |
+        (if $nc==0 then {outboundTag:"block"}
+         elif $nc==1 then {outboundTag:$ordered[0].tag}
+         else {balancerTag:$bal} end) as $route_target |
+        ({inbounds:[{listen:"0.0.0.0",port:$port,protocol:"dokodemo-door",
+           settings:{network:"tcp,udp",followRedirect:true},
+           sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true},
+           streamSettings:{sockopt:{tproxy:"tproxy"}}}],
+          outbounds:([$ordered[]|node_outbound(.)]+[{tag:"direct",protocol:"freedom",streamSettings:{sockopt:{mark:$mark}}} +
+           (if $f.enabled then {settings:{finalRules:[{ip:["127.0.0.0/8","::1/128"],action:"block"},{action:"allow"}]}} else {} end),
+           {tag:"block",protocol:"blackhole"}]),
+          routing:({domainStrategy:"IPIfNonMatch",rules:[
+           {type:"field",ip:["geoip:private"],outboundTag:"direct"},
+           {type:"field",domain:["geosite:cn"],outboundTag:"direct"},
+           {type:"field",ip:["geoip:cn"],outboundTag:"direct"},
+           ({type:"field",network:"tcp,udp"} + $route_target)]} +
+           (if $nc>=2 then {balancers:[{tag:$bal,
+             selector:(if $nc==2 then [$ordered[0].tag] else [$ordered[].tag] end),
+             strategy:{type:"leastPing"},
+             fallbackTag:(if $nc==2 then $ordered[1].tag else $ordered[0].tag end)}]}
+            else {} end))} +
+         (if $nc>=2 then {observatory:{subjectSelector:[$ordered[].tag],
+            probeURL:"https://www.gstatic.com/generate_204",probeInterval:"30s",enableConcurrency:true}}
+          else {} end)) |
         if $f.enabled then
           .inbounds += [{tag:unique_tag("fwd0"),listen:"127.0.0.1",port:$f.listenPort,protocol:"vless",
             settings:{decryption:"none",clients:[$f.users[]|{id:.uuid}]},
@@ -279,7 +292,7 @@ den_client_render() (
         else . end |
         if $sp==0 then . else
           .inbounds += [{tag:$st,listen:"127.0.0.1",port:$sp,protocol:"socks",settings:{udp:true}}] |
-          .routing.rules = ([{type:"field",inboundTag:[$st],outboundTag:$target}]+.routing.rules)
+          .routing.rules = ([({type:"field",inboundTag:[$st]} + $route_target)]+.routing.rules)
         end' "$state" > "$stage/xray-client.json" || return 1
 
     cat > "$stage/mosdns-client.yaml" <<EOF || return 1
@@ -474,7 +487,7 @@ den_client_validate() (
             [[ -s $stage/$file ]] && cmp -s "$stage/$file" "$expected/$file" || return 1
         fi
     done < "$expected/manifest"
-    jq -e 'type=="object" and ([..|objects|keys[]|select(test("^(observatory|burstObservatory|balancers|api|RoutingService)$"))]|length==0)' \
+    jq -e 'type=="object" and ([..|objects|keys[]|select(test("^(burstObservatory|api|RoutingService)$"))]|length==0)' \
         "$stage/xray-client.json" >/dev/null || return 1
     XRAY_LOCATION_ASSET=${DEN_RULES_DIR:-$DEN_ETC_DIR/rules} _den_xray_test_staged "$stage/xray-client.json" "$stage/fwd0" ||
         { den_log_error 'xray 客户端校验失败'; return 1; }
