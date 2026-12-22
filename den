@@ -13,6 +13,7 @@ for module in state txn assets server landing relay client menu; do source "$lib
 usage() {
     cat <<'EOF'
 用法：den help | version | platform | menu | status | apply | rules update
+  den install --wizard [--skip-assets]
   den install [--role server] --endpoint domain[:port] (--cert file --key file | --cf-token token) [--user id] [--uuid uuid] [--path path] [--skip-assets]
   den install [--role client] --lan-iface iface --lan-cidr cidr [--china-dns csv] [--uri uri --tag tag [--no-doh]] [--fallback-doh url] [--skip-assets]
   den install --role landing (--endpoint domain[:port] | --domain domain [--listen-port port]) [--public-port port] [--connect-host host] [--connect-port port] (--cert file --key file | --cf-token token) [--user id] [--uuid uuid] [--path path] [--skip-assets]
@@ -335,6 +336,15 @@ den_cmd_rules_update() {
 }
 
 install_role() {
+    if [[ ${1:-} == --wizard ]]; then
+        shift
+        case $# in
+            0) den_menu_install_wizard; return ;;
+            1) [[ $1 == --skip-assets ]] || usage_error 'wizard 参数错误'
+               den_menu_install_wizard --skip-assets; return ;;
+            *) usage_error 'wizard 参数错误' ;;
+        esac
+    fi
     local role='' choice endpoint='' user=main uuid='' path='' cert='' key='' token='' skip=0
     local public='' host='' cp='' domain='' listen='' engine=auto fallback='' doh=true landing=0
     local iface='' cidr='' dns=223.5.5.5,119.29.29.29 uri='' tag='' scope='' seen='|'

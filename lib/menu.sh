@@ -274,6 +274,118 @@ den_menu_client() {
     done
 }
 
+den_menu_ensure_nginx() {
+    if [[ -n ${DEN_SVC_RUNNER:-} ]]; then return 0; fi
+    if ! command -v nginx >/dev/null 2>&1; then
+        if command -v apt-get >/dev/null 2>&1; then
+            DEBIAN_FRONTEND=noninteractive apt-get update -qq &&
+                DEBIAN_FRONTEND=noninteractive apt-get install -y -qq nginx || return 1
+        elif command -v apk >/dev/null 2>&1; then
+            apk add --no-cache nginx || return 1
+        else
+            den_log_error '请先手动安装 nginx'
+            return 1
+        fi
+    fi
+    local www=${DEN_SERVER_WWW_DIR:-/var/www/den}
+    if [[ ! -f $www/index.html ]]; then
+        mkdir -p "$www" &&
+            printf '<!doctype html><html lang="en"><head><meta charset="utf-8"><title>Welcome</title></head><body><h1>Welcome</h1><p>Service online.</p></body></html>\n' > "$www/index.html" &&
+            chmod 644 "$www/index.html" || return 1
+    fi
+}
+
+den_menu_acme_env() {
+    if [[ -z ${DEN_ACME_BIN:-} ]] && ! command -v acme.sh >/dev/null 2>&1 && [[ -x /root/.acme.sh/acme.sh ]]; then
+        DEN_ACME_BIN=/root/.acme.sh/acme.sh
+        export DEN_ACME_BIN
+    fi
+}
+
+den_menu_install_wizard() {
+    local skip_opt=() choice endpoint cert_mode token cert key user domain listen public host cp
+    local iface='' default_iface='' cidr dns add_node tag uri no_doh engine args
+    if [[ ${1:-} == --skip-assets ]]; then skip_opt=(--skip-assets); fi
+    printf '%s\n' '=== den 交互安装向导 ===' \
+        '1) server   (标准服务端：Nginx + XHTTP + /dq DoH + 伪装站)' \
+        '2) client   (家里旁路网关 VM：TPROXY + RproxyC + FWD0)' \
+        '3) landing  (精简落地：仅 Xray TLS，适合 128MB 非特权 LXC)' \
+        '4) relay    (L4 中转 + 内网穿透服务端 RproxyS)' \
+        '0) 取消' >&2
+    den_menu_read '请选择角色' choice || return 1
+    case $choice in
+        0) return 0 ;;
+        1)
+            den_menu_ensure_nginx || return 1
+            den_menu_read '域名或域名:端口（默认 443）' endpoint &&
+                den_menu_read '证书方式：1) Cloudflare DNS-01  2) 导入已有证书' cert_mode &&
+                den_menu_read '初始用户 ID（留空 main）' user || return 1
+            args=(install --role server --endpoint "$endpoint" --user "${user:-main}")
+            case $cert_mode in
+                1)
+                    den_menu_acme_env
+                    den_menu_read 'Cloudflare API Token（输入隐藏）' token secret || return 1
+                    args+=(--cf-token "$token") ;;
+                2)
+                    den_menu_read '证书文件路径 (fullchain.pem)' cert &&
+                        den_menu_read '私钥文件路径 (privkey.pem)' key || return 1
+                    args+=(--cert "$cert" --key "$key") ;;
+                *) den_log_error '非法证书方式'; return 1 ;;
+            esac ;;
+        2)
+            default_iface=$("${DEN_IP_BIN:-ip}" -4 route show default 2>/dev/null | awk '{print $5; exit}' || true)
+            if [[ -n $default_iface ]]; then
+                den_menu_read "LAN 网卡（留空 ${default_iface}）" iface || return 1
+                iface=${iface:-$default_iface}
+            else
+                den_menu_read 'LAN 网卡（如 eth0）' iface || return 1
+            fi
+            den_menu_read 'LAN 网段 CIDR（如 10.0.0.0/24）' cidr &&
+                den_menu_read '国内 DNS（留空 223.5.5.5,119.29.29.29）' dns &&
+                den_menu_read '现在导入首个节点？(y/N)' add_node || return 1
+            args=(install --role client --lan-iface "$iface" --lan-cidr "$cidr" --china-dns "${dns:-223.5.5.5,119.29.29.29}")
+            if [[ $add_node == [yY] ]]; then
+                den_menu_read '节点 tag' tag &&
+                    den_menu_read 'vless:// 链接（输入隐藏）' uri secret &&
+                    den_menu_read '是否为无 DoH 落地/中转节点？(y/N)' no_doh || return 1
+                args+=(--uri "$uri" --tag "$tag")
+                if [[ $no_doh == [yY] ]]; then args+=(--no-doh); fi
+            fi ;;
+        3)
+            den_menu_read '落地证书域名（SNI）' domain &&
+                den_menu_read '监听端口（留空 443）' listen &&
+                den_menu_read '公网映射端口（留空同监听端口）' public &&
+                den_menu_read '前置中转地址（留空直连）' host || return 1
+            args=(install --role landing --domain "$domain" --listen-port "${listen:-443}")
+            if [[ -n $public ]]; then args+=(--public-port "$public"); fi
+            if [[ -n $host ]]; then
+                den_menu_read '前置中转端口（留空同公网端口）' cp || return 1
+                args+=(--connect-host "$host")
+                if [[ -n $cp ]]; then args+=(--connect-port "$cp"); fi
+            fi
+            den_menu_read '证书方式：1) 导入已有证书  2) Cloudflare DNS-01' cert_mode &&
+                den_menu_read '初始用户 ID（留空 main）' user || return 1
+            args+=(--user "${user:-main}")
+            case $cert_mode in
+                1)
+                    den_menu_read '证书文件路径 (fullchain.pem)' cert &&
+                        den_menu_read '私钥文件路径 (privkey.pem)' key || return 1
+                    args+=(--cert "$cert" --key "$key") ;;
+                2)
+                    den_menu_acme_env
+                    den_menu_read 'Cloudflare API Token（输入隐藏）' token secret || return 1
+                    args+=(--cf-token "$token") ;;
+                *) den_log_error '非法证书方式'; return 1 ;;
+            esac ;;
+        4)
+            den_menu_read '转发引擎策略（auto/nft/xray，留空 auto）' engine || return 1
+            args=(install --role relay --engine "${engine:-auto}") ;;
+        *) den_log_error '非法角色'; return 1 ;;
+    esac
+    if (( ${#skip_opt[@]} )); then args+=("${skip_opt[@]}"); fi
+    den_main "${args[@]}"
+}
+
 den_cmd_menu() {
     local role state
     den_load_state || return 1

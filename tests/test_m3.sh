@@ -127,4 +127,14 @@ check clean out
 # Invalid submenu choice and delete via menu
 check run 0 menu <<<$'10\n9\n11\n5\nhome\n2\n0\n12\n5\nu2\n2\n0\n0\n'
 check jq -e '.client.rproxyC.enabled==false and .client.fwd0.enabled==false and (.client.nodes[0].hasDoH==false)' "$state" >/dev/null
+
+# 5. Interactive install wizard (den install --wizard --skip-assets)
+export DEN_ETC_DIR=$tmp/wiz-relay
+check run 0 install --wizard --skip-assets <<<$'4\nauto\n'
+check jq -e '.role=="relay" and .relay.engine=="auto"' "$DEN_ETC_DIR/state.json" >/dev/null
+export DEN_ETC_DIR=$tmp/wiz-land DEN_CERT_DIR=$tmp/wiz-land/ssl DEN_LANDING_XRAY_CONF=$tmp/wiz-land/xray-landing.json
+check run 0 install --wizard --skip-assets <<<$'3\nland.example.com\n14443\n24443\n\n1\nmain\n'"$tmp/cert"$'\n'"$tmp/key"$'\n'
+check jq -e '.role=="landing" and .landing.listenPort==14443 and .landing.publicPort==24443' "$DEN_ETC_DIR/state.json" >/dev/null
+check run 0 install --wizard --skip-assets <<<$'0\n'
+check run 1 install --wizard --skip-assets <<<$'9\n'
 printf 'm3: %d passed, 0 failed\n' "$passed"

@@ -91,8 +91,17 @@ if [ "$#" -gt 0 ]; then
     exec /usr/local/bin/den "$@"
 fi
 
+if [ "${DEN_NO_INTERACTIVE:-0}" != 1 ] && [ -r /dev/tty ] && ( : < /dev/tty ) 2>/dev/null; then
+    if [ -f "${DEN_STATE_FILE:-/etc/den/state.json}" ]; then
+        exec /usr/local/bin/den menu </dev/tty
+    else
+        exec /usr/local/bin/den install --wizard </dev/tty
+    fi
+fi
+
 echo "已安装 $(/usr/local/bin/den version) 到 ${DEN_INSTALL_DIR}"
 echo "后续步骤："
+echo "  den install --wizard   # 交互式向导安装"
 echo "  den install --role server  --endpoint srv.example.com --cf-token \"<TOKEN>\"   # 需先装 nginx"
 echo "  den install --role landing --domain land.example.com --listen-port 14443 --public-port 24443 --cert /path/fullchain.pem --key /path/privkey.pem"
 echo "  den install --role relay   --engine auto"

@@ -6,21 +6,23 @@
 
 ## 一键安装
 
-安装依赖并将 `den` 部署到 `/opt/den`（自动建 `/usr/local/bin/den` 与 `/usr/local/lib/den` 软链）：
+安装依赖并将 `den` 部署到 `/opt/den`（自动建 `/usr/local/bin/den` 与 `/usr/local/lib/den` 软链）；若存在交互终端，跑完自动进入安装向导（已安装则直接进入 `den menu`）：
 
 ```bash
-# Debian 13 / Alpine 3.22（含 curl）
-curl -fsSL https://raw.githubusercontent.com/stuinx/den/main/install.sh | sh
+curl -Lso- https://raw.githubusercontent.com/stuinx/den/main/install.sh | bash
+# 或
+wget -qO- https://raw.githubusercontent.com/stuinx/den/main/install.sh | bash
 
-# Alpine 精简镜像（无 curl 时用 wget）
+# Alpine 精简镜像（无 bash 时用 sh）
 wget -qO- https://raw.githubusercontent.com/stuinx/den/main/install.sh | sh
 
-# 使用镜像前缀（国内拉取 GitHub 慢时）
+# 仅安装程序不进向导 / 使用镜像前缀
+DEN_NO_INTERACTIVE=1 curl -Lso- https://raw.githubusercontent.com/stuinx/den/main/install.sh | bash
 DEN_MIRROR_PREFIX="https://mirror.example.com/" \
-  curl -fsSL https://mirror.example.com/https://raw.githubusercontent.com/stuinx/den/main/install.sh | sh
+  curl -Lso- https://mirror.example.com/https://raw.githubusercontent.com/stuinx/den/main/install.sh | bash
 ```
 
-> `server` 角色需要额外安装 Nginx：`apt-get install -y nginx`（Debian）或 `apk add nginx`（Alpine）。`landing` / `relay` 不需要 Nginx。
+> 通过向导选择 `server` 角色时会自动安装 Nginx 并初始化静态伪装页；使用纯 CLI 安装 `server` 需先安装 Nginx（`apt-get install -y nginx` 或 `apk add nginx`）。
 
 ## 拓扑与协议
 
