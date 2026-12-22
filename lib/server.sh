@@ -320,9 +320,14 @@ _den_cert_issue() (
     local extra=''
     if [[ $kind == landing ]]; then extra="source $lib/landing.sh && "; fi
     hook="bash -c 'source $lib/common.sh && source $lib/platform.sh && source $lib/service.sh && source $lib/txn.sh && source $lib/server.sh && ${extra}den_detect_os && den_detect_init && den_${kind}_cert_renew_hook $cert.next $key.next $cert $key'"
-    "$acme" --issue --dns dns_cf -d "$domain" >/dev/null 2>&1 &&
-        "$acme" --install-cert -d "$domain" --fullchain-file "$cert.next" --key-file "$key.next" \
-            --reloadcmd "$hook" >/dev/null 2>&1
+    local issue_rc=0
+    "$acme" --issue --dns dns_cf -d "$domain" >/dev/null 2>&1 || issue_rc=$?
+    if [[ $issue_rc != 0 && $issue_rc != 2 ]]; then
+        den_log_error 'acme.sh 签发证书失败，请检查域名解析与 Cloudflare Token 权限'
+        return 1
+    fi
+    "$acme" --install-cert -d "$domain" --fullchain-file "$cert.next" --key-file "$key.next" \
+        --reloadcmd "$hook" >/dev/null 2>&1
 )
 
 den_server_cert_renew_hook() { _den_cert_replace server 1 "$@"; }

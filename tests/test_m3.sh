@@ -128,13 +128,17 @@ check clean out
 check run 0 menu <<<$'10\n9\n11\n5\nhome\n2\n0\n12\n5\nu2\n2\n0\n0\n'
 check jq -e '.client.rproxyC.enabled==false and .client.fwd0.enabled==false and (.client.nodes[0].hasDoH==false)' "$state" >/dev/null
 
-# 5. Interactive install wizard (den install --wizard --skip-assets)
+# 5. Interactive install wizard (den install --wizard --skip-assets, including Enter defaults = 1)
 export DEN_ETC_DIR=$tmp/wiz-relay
-check run 0 install --wizard --skip-assets <<<$'4\nauto\n'
+check run 0 install --wizard --skip-assets <<<$'4\n\n'
 check jq -e '.role=="relay" and .relay.engine=="auto"' "$DEN_ETC_DIR/state.json" >/dev/null
 export DEN_ETC_DIR=$tmp/wiz-land DEN_CERT_DIR=$tmp/wiz-land/ssl DEN_LANDING_XRAY_CONF=$tmp/wiz-land/xray-landing.json
-check run 0 install --wizard --skip-assets <<<$'3\nland.example.com\n14443\n24443\n\n1\nmain\n'"$tmp/cert"$'\n'"$tmp/key"$'\n'
-check jq -e '.role=="landing" and .landing.listenPort==14443 and .landing.publicPort==24443' "$DEN_ETC_DIR/state.json" >/dev/null
+check run 0 install --wizard --skip-assets <<<$'3\nland.example.com\n14443\n24443\n\n\n'"$tmp/cert"$'\n'"$tmp/key"$'\n\n'
+check jq -e '.role=="landing" and .landing.listenPort==14443 and .landing.publicPort==24443 and .landing.users[0].id=="main"' "$DEN_ETC_DIR/state.json" >/dev/null
+export DEN_ETC_DIR=$tmp/wiz-srv DEN_CERT_DIR=$tmp/wiz-srv/ssl
+export DEN_SERVER_XRAY_CONF=$tmp/wiz-srv/xray-server.json DEN_SERVER_MOSDNS_CONF=$tmp/wiz-srv/mosdns-server.yaml
+check run 0 install --wizard --skip-assets <<<$'\nsrv.example.com:2087\n2\n'"$tmp/cert"$'\n'"$tmp/key"$'\n\n'
+check jq -e '.role=="server" and .server.port==2087 and .server.users[0].id=="main"' "$DEN_ETC_DIR/state.json" >/dev/null
 check run 0 install --wizard --skip-assets <<<$'0\n'
 check run 1 install --wizard --skip-assets <<<$'9\n'
 printf 'm3: %d passed, 0 failed\n' "$passed"
