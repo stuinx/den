@@ -141,4 +141,16 @@ check run 0 install --wizard --skip-assets <<<$'\nsrv.example.com:2087\n2\n'"$tm
 check jq -e '.role=="server" and .server.port==2087 and .server.users[0].id=="main"' "$DEN_ETC_DIR/state.json" >/dev/null
 check run 0 install --wizard --skip-assets <<<$'0\n'
 check run 1 install --wizard --skip-assets <<<$'9\n'
+
+# 6. Two-level wildcard multi-SAN cert request (a.b.c.com -> a.b.c.com + *.a.b.c.com + *.b.c.com)
+printf '%s\n' '#!/bin/sh' 'echo "$*" >> "$TMPDIR/acme-args"' > "$tmp/acme-mock"
+chmod 755 "$tmp/acme-mock"
+printf "CF_Token='fixture-token'\n" > "$tmp/cf-tok"
+chmod 600 "$tmp/cf-tok"
+source "$root/lib/common.sh"
+source "$root/lib/state.sh"
+source "$root/lib/txn.sh"
+source "$root/lib/server.sh"
+DEN_ACME_BIN="$tmp/acme-mock" DEN_CERT_DIR="$tmp/wc-ssl" check den_server_cert_issue a.b.c.com "$tmp/cf-tok"
+check grep -Fxq -- '--issue --dns dns_cf -d a.b.c.com -d *.a.b.c.com -d *.b.c.com' "$tmp/acme-args"
 printf 'm3: %d passed, 0 failed\n' "$passed"

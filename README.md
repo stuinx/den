@@ -57,6 +57,8 @@ DEN_MIRROR_PREFIX="https://mirror.example.com/" \
 ### 1. 标准服务端 `server`（Nginx + XHTTP + `/dq` DoH + 伪装站）
 
 ```bash
+# 方式 A：Cloudflare DNS-01 自动签发两级通配符多 SAN 证书（默认 443，可加 :端口）
+# 输入 a.b.c.com 会签发 a.b.c.com + *.a.b.c.com + *.b.c.com，方便跨节点导入复用
 ./den install --role server --endpoint srv.example.com:443 \
   --cf-token "<CF_TOKEN>" --user main
 # 或导入已有证书：

@@ -60,7 +60,7 @@ check den_state_validate server
 check den_server_save_cf_token fixture "$tmp/cf"
 mock_acme() {
     case "$*" in
-        "--issue --dns dns_cf -d edge.example") return 0 ;;
+        "--issue --dns dns_cf -d edge.example -d *.edge.example") return 0 ;;
         "--install-cert "*den_landing_cert_renew_hook*) return 0 ;;
         *) return 1 ;;
     esac
