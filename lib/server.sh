@@ -320,18 +320,28 @@ _den_cert_issue() (
     local extra=''
     if [[ $kind == landing ]]; then extra="source $lib/landing.sh && "; fi
     hook="bash -c 'source $lib/common.sh && source $lib/platform.sh && source $lib/service.sh && source $lib/txn.sh && source $lib/server.sh && ${extra}den_detect_os && den_detect_init && den_${kind}_cert_renew_hook $cert.next $key.next $cert $key'"
-    local issue_rc=0 issue_args=(-d "$domain")
+    local issue_rc=0 cert_main=$domain issue_args=(-d "$domain") issue_log parent err_tail
     if [[ $domain == *.*.* ]]; then
-        issue_args+=(-d "*.$domain" -d "*.${domain#*.}")
+        parent=${domain#*.}
+        cert_main="*.$domain"
+        issue_args=(-d "*.$domain" -d "*.$parent" -d "$parent")
     elif [[ $domain == *.* ]]; then
-        issue_args+=(-d "*.$domain")
+        issue_args=(-d "$domain" -d "*.$domain")
     fi
-    "$acme" --issue --dns dns_cf "${issue_args[@]}" >/dev/null 2>&1 || issue_rc=$?
+    issue_log=$(mktemp "${TMPDIR:-/tmp}/den-acme.XXXXXXXX") || return 1
+    "$acme" --issue --dns dns_cf "${issue_args[@]}" >"$issue_log" 2>&1 || issue_rc=$?
     if [[ $issue_rc != 0 && $issue_rc != 2 ]]; then
         den_log_error 'acme.sh 签发证书失败，请检查域名解析与 Cloudflare Token 权限'
+        err_tail=$(grep -v '^[[:space:]]*$' "$issue_log" | tail -n 6 || true)
+        if [[ -n $err_tail ]]; then
+            [[ -z $CF_Token ]] || err_tail=${err_tail//"$CF_Token"/[REDACTED]}
+            den_log_error "$err_tail"
+        fi
+        rm -f "$issue_log"
         return 1
     fi
-    "$acme" --install-cert -d "$domain" --fullchain-file "$cert.next" --key-file "$key.next" \
+    rm -f "$issue_log"
+    "$acme" --install-cert -d "$cert_main" --fullchain-file "$cert.next" --key-file "$key.next" \
         --reloadcmd "$hook" >/dev/null 2>&1
 )
 

@@ -66,8 +66,8 @@ mock_ssl() {
 mock_acme() {
     [[ $CF_Token == "$fixture" ]] || return 1
     case "$*" in
-        "--issue --dns dns_cf -d srv.example.com -d *.srv.example.com -d *.example.com") touch issued ;;
-        "--install-cert "*".next"*--reloadcmd*den_server_cert_renew_hook*) test -f issued ;;
+        "--issue --dns dns_cf -d *.srv.example.com -d *.example.com -d example.com") touch issued ;;
+        "--install-cert -d *.srv.example.com "*".next"*--reloadcmd*den_server_cert_renew_hook*) test -f issued ;;
         *) return 1 ;;
     esac
 }
