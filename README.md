@@ -4,6 +4,24 @@
 
 - 设计文档：[第一阶段设计](docs/DESIGN.md)｜[第二阶段设计](docs/DESIGN-PHASE2.md)
 
+## 一键安装
+
+安装依赖并将 `den` 部署到 `/opt/den`（自动建 `/usr/local/bin/den` 与 `/usr/local/lib/den` 软链）：
+
+```bash
+# Debian 13 / Alpine 3.22（含 curl）
+curl -fsSL https://raw.githubusercontent.com/stuinx/den/main/install.sh | sh
+
+# Alpine 精简镜像（无 curl 时用 wget）
+wget -qO- https://raw.githubusercontent.com/stuinx/den/main/install.sh | sh
+
+# 使用镜像前缀（国内拉取 GitHub 慢时）
+DEN_MIRROR_PREFIX="https://mirror.example.com/" \
+  curl -fsSL https://mirror.example.com/https://raw.githubusercontent.com/stuinx/den/main/install.sh | sh
+```
+
+> `server` 角色需要额外安装 Nginx：`apt-get install -y nginx`（Debian）或 `apk add nginx`（Alpine）。`landing` / `relay` 不需要 Nginx。
+
 ## 拓扑与协议
 
 ```text
