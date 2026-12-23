@@ -132,7 +132,7 @@ _den_validate_rule_text() {
     LC_ALL=C awk -v kind="$2" '
         tolower($0) ~ /<(html|!doctype)/ { exit 1 }
         { sub(/\r$/, "") }
-        kind == "domain" && /^[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)+$/ { ok=1 }
+        kind == "domain" && /^(full:|domain:)?[a-zA-Z0-9_-]+(\.[a-zA-Z0-9_-]+)*$/ { ok=1 }
         kind == "ip" && /^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+\/[0-9]+$/ {
             split($0, a, /[.\/]/)
             if (a[1]+0 <= 255 && a[2]+0 <= 255 && a[3]+0 <= 255 && a[4]+0 <= 255 && a[5]+0 <= 32) ok=1
@@ -145,8 +145,9 @@ den_update_rules() (
     local dir="${1:-${DEN_RULES_DIR:-$DEN_ETC_DIR/rules}}"
     local base="${DEN_RULES_BASE_URL:-https://github.com/Loyalsoldier/v2ray-rules-dat/releases/latest/download}"
     local cn="${DEN_GEOIP_TEXT_URL:-https://raw.githubusercontent.com/Loyalsoldier/geoip/release/text/cn.txt}"
-    local stage name url hash site ip direct text now backup restore
-    local files=(geosite.dat geoip.dat direct-list.txt cn.txt rules-manifest.json)
+    local adblock_url="${DEN_ADBLOCK_TEXT_URL:-https://raw.githubusercontent.com/Loyalsoldier/v2ray-rules-dat/release/reject-list.txt}"
+    local stage name url hash site ip direct text now backup restore adblock=''
+    local files=(geosite.dat geoip.dat direct-list.txt cn.txt)
     umask 077
     mkdir -p "$dir" || return 1
     stage=$(mktemp -d "$dir/.rules.XXXXXXXX") || return 1
@@ -166,13 +167,36 @@ den_update_rules() (
     direct=$(den_sha256_file "$stage/direct-list.txt") || return 1
     text=$(den_sha256_file "$stage/cn.txt") || return 1
     now=$(date -u '+%Y-%m-%dT%H:%M:%SZ') || return 1
-    jq -n --arg geositeSha256 "$site" --arg geoipSha256 "$ip" --arg directListSha256 "$direct" \
-        --arg cnTxtSha256 "$text" --arg updatedAt "$now" '$ARGS.named' > "$stage/rules-manifest.json" || return 1
+    if [[ ( -z ${DEN_OFFLINE_DIR:-} || -e $DEN_OFFLINE_DIR/adblock-list.txt || -n ${DEN_DOWNLOAD_CMD:-} ) ]] &&
+        _den_fetch_source "$adblock_url" adblock-list.txt "$stage/reject-list.txt" 2>/dev/null; then
+        LC_ALL=C awk '
+            { sub(/\r$/, ""); sub(/^[ \t]+/, ""); sub(/[ \t]+$/, "") }
+            /</ { exit 1 }
+            /^($|#)/ { next }
+            !/^(full:|domain:)?[A-Za-z0-9_-]+(\.[A-Za-z0-9_-]+)*$/ { exit 1 }
+            { print tolower($0) }
+        ' "$stage/reject-list.txt" > "$stage/adblock-list.txt" ||
+            { den_log_error '广告规则包含无效条目'; return 1; }
+        _den_validate_rule_text "$stage/adblock-list.txt" domain || return 1
+        adblock=$(den_sha256_file "$stage/adblock-list.txt") || return 1
+        files+=('adblock-list.txt')
+    else
+        den_log_info '广告规则源不可用，跳过本次广告规则更新'
+    fi
+    files+=('rules-manifest.json')
 
     backup="$stage/old"
     mkdir "$backup" || return 1
     mkdir "$dir/.update.lock" || { den_log_error '无法获取规则更新锁'; return 1; }
     trap 'rmdir "$dir/.update.lock"; rm -rf "$stage"' EXIT
+    if [[ -z $adblock && -s $dir/adblock-list.txt ]]; then
+        [[ ! -L $dir/adblock-list.txt ]] || return 1
+        adblock=$(den_sha256_file "$dir/adblock-list.txt") || return 1
+    fi
+    jq -n --arg geositeSha256 "$site" --arg geoipSha256 "$ip" --arg directListSha256 "$direct" \
+        --arg cnTxtSha256 "$text" --arg updatedAt "$now" --arg adblockListSha256 "$adblock" \
+        '$ARGS.named | if .adblockListSha256 == "" then del(.adblockListSha256) else . end' \
+        > "$stage/rules-manifest.json" || return 1
     for name in "${files[@]}"; do
         [[ ! -L "$dir/$name" ]] || return 1
         if [[ -e "$dir/$name" ]]; then

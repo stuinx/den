@@ -170,6 +170,41 @@ den_client_node_ping() {
     fi
 }
 
+den_client_adblock_enable() { _den_client_edit "$1" "$2" '.client.adblock.enabled=true'; }
+den_client_adblock_disable() { _den_client_edit "$1" "$2" '.client.adblock.enabled=false'; }
+
+_den_client_adblock_modify() {
+    local state=$1 domain=$2 out=$3 list=$4 operation=$5 other=allow
+    if [[ $list == allow ]]; then other=block; fi
+    _den_client_edit "$state" "$out" --arg domain "$domain" --arg list "$list" \
+        --arg other "$other" --arg operation "$operation" '
+        ($domain|ascii_downcase) as $d |
+        if $operation=="add" then
+            if any(.client.adblock[$other][]?; ascii_downcase==$d) then error("域名已在另一份名单中")
+            else .client.adblock |= ((. // {enabled:false}) |
+                .[$list] = ([(.[$list][]?|ascii_downcase),$d]|unique)) end
+        elif any(.client.adblock[$list][]?; ascii_downcase==$d) then
+            .client.adblock[$list] |= map(select(ascii_downcase!=$d))
+        else error("域名不在名单中") end'
+}
+
+den_client_adblock_allow() { _den_client_adblock_modify "$@" allow add; }
+den_client_adblock_unallow() { _den_client_adblock_modify "$@" allow remove; }
+den_client_adblock_block() { _den_client_adblock_modify "$@" block add; }
+den_client_adblock_unblock() { _den_client_adblock_modify "$@" block remove; }
+
+den_client_adblock_list() {
+    _den_client_check "$1" && jq -r '.client.adblock | "allow:", .allow[]?, "block:", .block[]?' "$1"
+}
+
+den_client_adblock_status() {
+    local rules=${DEN_RULES_DIR:-$DEN_ETC_DIR/rules}/adblock-list.txt info='规则文件缺失'
+    _den_client_check "$1" || return 1
+    if [[ -f $rules ]]; then info="规则文件 $(awk 'END {print NR+0}' "$rules") 行"; fi
+    jq -r --arg info "$info" '.client.adblock |
+        "去广告: \(if .enabled then "on" else "off" end) (\($info), allow \(.allow|length), block \(.block|length))"' "$1"
+}
+
 den_client_resolve_dns_mode() {
     _den_client_check "$1" || return 1
     jq -r '.client | .primaryTag as $tag |
@@ -191,6 +226,8 @@ den_client_render() (
     local mark=${DEN_CLIENT_XRAY_MARK:-255} listen=${DEN_CLIENT_MOSDNS_LISTEN:-} lan_ip=''
     local nft=${DEN_NFT_BIN:-nft} ip=${DEN_IP_BIN:-ip} xray=${DEN_XRAY_BIN:-xray} mos=${DEN_MOSDNS_BIN:-mosdns}
     local units suffix mode name unit bin args server
+    local adblock=false allow_file=${DEN_CLIENT_ADBLOCK_ALLOW_FILE:-$DEN_ETC_DIR/adblock-allow.txt}
+    local block_file=${DEN_CLIENT_ADBLOCK_BLOCK_FILE:-$DEN_ETC_DIR/adblock-block.txt}
     umask 077
     _den_client_check "$state" || return 1
     case ${DEN_INIT:-} in
@@ -201,6 +238,23 @@ den_client_render() (
     for value in "$xc" "$mc" "$nc" "$route" "$sys" "$rules" "$units" "$nft" "$ip" "$xray" "$mos"; do
         [[ $value =~ ^[a-zA-Z0-9_./+-]+$ ]] || return 1
     done
+    if jq -e '.client.adblock.enabled==true' "$state" >/dev/null; then
+        adblock=true
+        [[ $allow_file != "$block_file" ]] || return 1
+        for value in "$allow_file" "$block_file"; do
+            [[ $value =~ ^/[a-zA-Z0-9_./+-]+$ ]] || return 1
+        done
+        jq -r '[
+            .client.adblock.allow[]?, (.client.nodes[] | .domain,.sni),
+            .client.rproxyC.serverHost, .client.rproxyC.sni, .client.fwd0.domain, .client.fwd0.publicHost,
+            (.client.fallbackDoh? | strings | capture("^https://(?<host>[^/:?]+)").host), .ddns.domain
+        ] | map(strings | select(length<=253 and test("[a-zA-Z]") and
+            (split(".") | all(.[]; test("\\A[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\z"))))
+            | ascii_downcase) | unique[]' \
+            "$state" > "$stage/adblock-allow.txt" || return 1
+        jq -r '[.client.adblock.block[]? | ascii_downcase] | unique[]' "$state" > "$stage/adblock-block.txt" || return 1
+        chmod 0644 "$stage/adblock-allow.txt" "$stage/adblock-block.txt" || return 1
+    fi
     for value in "$mark" "$fw"; do
         [[ $value =~ ^(0[xX][[:xdigit:]]{1,8}|[1-9][0-9]{0,9})$ ]] && (( value > 0 && value <= 4294967295 )) || return 1
     done
@@ -295,8 +349,32 @@ den_client_render() (
           .routing.rules = ([({type:"field",inboundTag:[$st]} + $route_target)]+.routing.rules)
         end' "$state" > "$stage/xray-client.json" || return 1
 
-    cat > "$stage/mosdns-client.yaml" <<EOF || return 1
-plugins:
+    printf 'plugins:\n' > "$stage/mosdns-client.yaml" || return 1
+    if [[ $adblock == true ]]; then
+        {
+            cat <<EOF
+  - tag: adblock_allow
+    type: domain_set
+    args:
+      files:
+        - "$allow_file"
+  - tag: adblock_block
+    type: domain_set
+    args:
+      files:
+        - "$block_file"
+EOF
+            if [[ -s $rules/adblock-list.txt ]]; then printf '        - "%s/adblock-list.txt"\n' "$rules"; fi
+            cat <<'EOF'
+  - tag: adblock_check
+    type: sequence
+    args:
+      - matches: "qname $adblock_block"
+        exec: reject 3
+EOF
+        } >> "$stage/mosdns-client.yaml" || return 1
+    fi
+    cat >> "$stage/mosdns-client.yaml" <<EOF || return 1
   - tag: dns_cache
     type: cache
     args:
@@ -332,6 +410,16 @@ EOF
   - tag: main
     type: sequence
     args:
+EOF
+    if [[ $adblock == true ]]; then
+        cat >> "$stage/mosdns-client.yaml" <<'EOF' || return 1
+      - matches: "!qname $adblock_allow"
+        exec: jump adblock_check
+      - matches: has_resp
+        exec: accept
+EOF
+    fi
+    cat >> "$stage/mosdns-client.yaml" <<'EOF' || return 1
       - exec: $dns_cache
       - matches: has_resp
         exec: accept
@@ -433,6 +521,9 @@ nft-tproxy.conf|$nc|0644
 tproxy-route.sh|$route|0755
 99-den-client.conf|$sys|0644
 EOF
+    if [[ $adblock == true ]]; then
+        printf 'adblock-allow.txt|%s|0644\nadblock-block.txt|%s|0644\n' "$allow_file" "$block_file" >> "$manifest" || return 1
+    fi
     for name in den-xray den-mosdns den-tproxy; do
         unit=$name$suffix
         case $name in
@@ -468,7 +559,7 @@ EOF
 )
 
 den_client_validate() (
-    local stage=$2 mos=${DEN_MOSDNS_BIN:-mosdns} expected file pid
+    local stage=$2 mos=${DEN_MOSDNS_BIN:-mosdns} expected file dest pid
     local yaml=$stage/mosdns-client.yaml
     umask 077
     expected=$(mktemp -d "$stage/.expected.XXXXXXXX") || return 1
@@ -480,9 +571,11 @@ den_client_validate() (
         den_home_cert_manifest "$1" fwd0 >> "$expected/manifest" || return 1
     fi
     cmp -s "$3" "$expected/manifest" || return 1
-    while IFS='|' read -r file _; do
+    while IFS='|' read -r file dest _; do
         if [[ $file == fwd0-fullchain.pem || $file == fwd0-privkey.pem ]]; then
             [[ -s $stage/$file && ! -L $stage/$file ]] || return 1
+        elif [[ $file == adblock-allow.txt || $file == adblock-block.txt ]]; then
+            [[ -f $stage/$file && ! -L $stage/$file ]] && cmp -s "$stage/$file" "$expected/$file" || return 1
         else
             [[ -s $stage/$file ]] && cmp -s "$stage/$file" "$expected/$file" || return 1
         fi
@@ -494,6 +587,15 @@ den_client_validate() (
     grep -Fq 'table inet den_tproxy' "$stage/nft-tproxy.conf" &&
         ! grep -Eq 'flush[[:space:]]+ruleset' "$stage/nft-tproxy.conf" &&
         "${DEN_NFT_BIN:-nft}" -c -f "$stage/nft-tproxy.conf" || return 1
+    if [[ -f $expected/adblock-allow.txt ]]; then
+        awk -v allow="${DEN_CLIENT_ADBLOCK_ALLOW_FILE:-$DEN_ETC_DIR/adblock-allow.txt}" \
+            -v block="${DEN_CLIENT_ADBLOCK_BLOCK_FILE:-$DEN_ETC_DIR/adblock-block.txt}" -v dir="$expected" '
+            $0 == "        - \"" allow "\"" { $0="        - \"" dir "/adblock-allow.txt\"" }
+            $0 == "        - \"" block "\"" { $0="        - \"" dir "/adblock-block.txt\"" }
+            { print }
+        ' "$yaml" > "$expected/adblock-probe.yaml" || return 1
+        yaml=$expected/adblock-probe.yaml
+    fi
     if [[ -n ${DEN_MOSDNS_VALIDATE_CMD:-} ]]; then
         "$DEN_MOSDNS_VALIDATE_CMD" "$yaml"
     elif command -v "$mos" >/dev/null; then

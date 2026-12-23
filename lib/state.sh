@@ -63,6 +63,13 @@ den_state_validate() {
             (.targetPort|port) and (.proto=="tcp" or .proto=="udp" or .proto=="tcp,udp");
         def feature(k; check): (has(k)|not) or
             (.[k] | type=="object" and (.enabled==false or (.enabled==true and check)));
+        def domain_list(k): (has(k)|not) or
+            (.[k] | type=="array" and all(.[];hostname) and distinct(.));
+        def adblock: type=="object" and (.enabled|type=="boolean") and domain_list("allow") and domain_list("block");
+        def ddns: .provider=="cloudflare" and (.domain|hostname) and (.tokenFile|text)
+            and (.ipv4|type=="boolean") and (.ipv6|type=="boolean") and (.ipv4 or .ipv6)
+            and (.proxied|type=="boolean")
+            and (.intervalMin|type=="number" and floor==. and .>=1 and .<=1440);
         def certificate: type=="object" and (.certFile|text) and (.keyFile|text);
         def mapping: type=="object" and all([.name,.tag][]; text and test("\\A[A-Za-z0-9_-]+\\z")) and
             (.extPort|port) and (.proto=="tcp" or .proto=="udp" or .proto=="tcp,udp");
@@ -89,12 +96,13 @@ den_state_validate() {
             and ((has("hasDoH")|not) or (.hasDoH|type=="boolean")) and .protocol == "vless" and .transport == "xhttp" and .tls == true and (.sni | token);
         def client: type == "object" and (.lanInterface | token) and (.lanCidr | cidr)
             and feature("rproxyC";rpc) and feature("fwd0";fwd0)
+            and ((has("adblock")|not) or (.adblock|adblock))
             and (.chinaDns | type == "array" and length > 0 and all(.[]; dns))
             and ((has("fallbackDoh")|not) or (.fallbackDoh|token and test("\\Ahttps://[A-Za-z0-9.-]+(:[0-9]+)?([/?][^|[:cntrl:]]*)?\\z")))
             and (.nodes | type == "array" and all(.[]; node) and distinct(.tag))
             and (.primaryTag as $primary | if .nodes == [] then $primary == ""
                 else any(.nodes[]; .tag == $primary) end);
-        length == 1 and (.[0] | type == "object" and .schemaVersion == 1 and
+        length == 1 and (.[0] | type == "object" and .schemaVersion == 1 and feature("ddns";ddns) and
             ((.role=="landing" and (.landing|landing)) or (.role=="relay" and (.relay|relay)) or
             (.role == "server" and (.server | server)) or (.role == "client" and (.client | client))))
     ' < "$file" >/dev/null 2>&1; then

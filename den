@@ -1,4 +1,5 @@
 #!/usr/bin/env bash
+if [[ ${1:-} == ddns ]]; then set +x; fi
 set -euo pipefail
 case ":$PATH:" in *:/usr/local/bin:*) ;; *) export PATH="$PATH:/usr/local/bin" ;; esac
 
@@ -8,7 +9,7 @@ DEN_BIN=${DEN_BIN:-${lib%/lib}/den}
 source "$lib/common.sh"
 source "$lib/platform.sh"
 source "$lib/service.sh"
-for module in state txn assets server landing relay client menu; do source "$lib/$module.sh"; done
+for module in state txn assets server landing relay client ddns menu; do source "$lib/$module.sh"; done
 
 usage() {
     cat <<'EOF'
@@ -31,6 +32,10 @@ usage() {
   den user list | add id [uuid] | del id | show [id] [--qr]
   den node list | import tag uri [--primary] [--no-doh] [--sni domain] | add tag domain[:port] uuid path [sni] [--primary] [--no-doh] [--sni domain]
   den node use tag | del tag [new_primary_tag] | ping tag
+  den adblock enable | disable | status | list (client)
+  den adblock allow | unallow | block | unblock <domain> (client)
+  den ddns enable --domain <domain> [--cf-token <token>] [--ipv4|--no-ipv4] [--ipv6|--no-ipv6] [--proxied] [--interval <min>]
+  den ddns disable | status | run [--force]
 EOF
 }
 
@@ -223,6 +228,29 @@ den_render_checked() {
         den_landing_cert_import "$cert" "$key" "$2/fullchain.pem" "$2/privkey.pem" || return 1
         jq -r '.landing.cert | "fullchain.pem|\(.certFile)|0600","privkey.pem|\(.keyFile)|0600"' "$1" >> "$3" || return 1
     fi
+    if [[ $action == den_ddns_enable ]]; then
+        local token_file
+        token_file=$(jq -er '.ddns.tokenFile' "$1") || return 1
+        if [[ -n $ddns_token ]]; then
+            [[ $token_file =~ ^/[a-zA-Z0-9_./+-]+$ ]] || return 1
+            if awk -F'|' -v file="$token_file" '$2==file {found=1} END {exit !found}' "$3"; then
+                den_log_error 'DDNS Token 路径与角色配置冲突'
+                return 1
+            fi
+            den_ddns_save_token "$ddns_token" "$2/ddns-cf.token" &&
+                cp "$3" "$2/.role-manifest" &&
+                printf 'ddns-cf.token|%s|0600\n' "$token_file" >> "$3" || return 1
+        elif ! _den_ddns_read_token "$token_file" >/dev/null; then
+            den_log_error '没有可复用的 0600 DDNS Token，请提供 --cf-token'
+            return 1
+        fi
+    fi
+}
+
+den_validate_checked() {
+    local manifest=$3
+    if [[ -f $2/.role-manifest ]]; then manifest=$2/.role-manifest; fi
+    "den_${role}_validate" "$1" "$2" "$manifest"
 }
 
 den_activate_checked() {
@@ -276,15 +304,23 @@ den_change() (
             fi ;;
         apply) cp "$work/base" "$next" || return 1 ;;
         node_add) den_client_node_add "$work/base" "$1" "$next" "$2" || usage_error '节点无效或重复' ;;
+        den_client_adblock_*|den_ddns_*) "$action" "$work/base" "$@" "$next" || return 1 ;;
         *) "$action" "$work/base" "$@" "$next" || usage_error '用户、节点或转发规则无效，请检查标识、端口及替代主节点' ;;
     esac
-    den_txn_apply "$next" den_render_checked "den_${role}_validate" den_activate_checked '' "_den_${role}_rollback_hook" 2>&1 >/dev/null | den_redact >&2 || {
+    den_txn_apply "$next" den_render_checked den_validate_checked den_activate_checked '' "_den_${role}_rollback_hook" 2>&1 >/dev/null | den_redact >&2 || {
         den_log_error '配置事务失败'; return 1;
     }
     if [[ $action == install && ( $role == server || $role == landing ) ]]; then "den_${role}_share_info" "$state" "$user" --qr; fi
 )
 
-den_cmd_apply() { den_change apply; }
+den_ddns_sync_committed() (
+    if ! jq -e 'has("ddns")' "$state" >/dev/null; then return 0; fi
+    den_txn_lock || return 1
+    trap den_txn_unlock EXIT
+    den_ddns_sync_service "$state" || { den_log_error 'DDNS 配置已保存，调度同步失败，可用 den apply 重试'; return 1; }
+)
+
+den_cmd_apply() { den_change apply && den_ddns_sync_committed; }
 den_cmd_user_add() { den_change den_${role}_user_add "$@"; }
 den_cmd_user_del() { den_change den_${role}_user_del "$@"; }
 den_cmd_node_use() { den_change den_client_node_select "$@"; }
@@ -310,7 +346,8 @@ den_cmd_status() {
             jq -r '.client |
                 "RproxyC: \(if .rproxyC.enabled then "\(.rproxyC.serverHost):\(.rproxyC.serverPort) \(.rproxyC.security) 映射数 \(.rproxyC.mappings|length)" else "off" end)",
                 "FWD0: \(if .fwd0.enabled then "\(.fwd0.listenPort) -> \(.fwd0.publicHost):\(.fwd0.publicPort) TLS 用户数 \(.fwd0.users|length)" else "off" end)"' "$state" || return 1
-            den_client_resolve_dns_mode "$state" | awk -F'|' '{print "国外 DNS: "$1 ($3==""?"":" ("$3")")}' || return 1 ;;
+            den_client_resolve_dns_mode "$state" | awk -F'|' '{print "国外 DNS: "$1 ($3==""?"":" ("$3")")}' || return 1
+            den_client_adblock_status "$state" || return 1 ;;
         server) jq -r '"用户数: \(.server.users|length)"' "$state" || return 1 ;;
         landing)
             jq -r '.landing | "域名: \(.domain)\n监听端口: \(.listenPort)\n公网端口: \(.publicPort)",
@@ -334,13 +371,60 @@ den_cmd_status() {
         if den_svc_is_active "$service" >/dev/null 2>&1; then active=active; else active=inactive; fi
         printf '%s: %s\n' "$service" "$active"
     done
+    if jq -e 'has("ddns")' "$state" >/dev/null; then den_ddns_status "$state"; fi
 }
 
 den_cmd_rules_update() {
     den_update_rules || return 1
     if [[ $role == client ]]; then
+        if jq -e '.client.adblock.enabled==true' "$state" >/dev/null; then
+            den_change apply
+            return
+        fi
         (den_svc_restart den-xray && den_svc_restart den-mosdns) 2>&1 | den_redact >&2
     fi
+}
+
+den_ddns_command() {
+    local operation=${1:-} domain='' ddns_token='' ipv4=true ipv6=false proxied=false interval=5 token_file
+    [[ $# -gt 0 ]] || usage_error '缺少 DDNS 操作'
+    shift
+    den_load_state || return 1
+    case $operation in
+        status) [[ $# == 0 ]] || usage_error 'DDNS status 参数错误'; den_ddns_status "$state" ;;
+        run)
+            [[ $# == 0 || ( $# == 1 && $1 == --force ) ]] || usage_error 'DDNS run 参数错误'
+            den_ddns_run "$@" ;;
+        disable)
+            [[ $# == 0 ]] || usage_error 'DDNS disable 参数错误'
+            den_check_platform && den_change den_ddns_disable && den_ddns_sync_committed ;;
+        enable)
+            while (( $# )); do
+                case $1 in
+                    --domain|--cf-token|--interval)
+                        [[ -n ${2:-} ]] || usage_error '缺少 DDNS 参数值'
+                        case $1 in
+                            --domain) domain=$2 ;;
+                            --cf-token) ddns_token=$2 ;;
+                            --interval) interval=$2 ;;
+                        esac
+                        shift ;;
+                    --ipv4) ipv4=true ;;
+                    --no-ipv4) ipv4=false ;;
+                    --ipv6) ipv6=true ;;
+                    --no-ipv6) ipv6=false ;;
+                    --proxied) proxied=true ;;
+                    *) usage_error '未知 DDNS 参数' ;;
+                esac
+                shift
+            done
+            [[ -n $domain ]] || usage_error '需要 --domain'
+            token_file=${DEN_DDNS_TOKEN_FILE:-$DEN_ETC_DIR/ddns-cf.token}
+            den_check_platform &&
+                den_change den_ddns_enable "$domain" "$ipv4" "$ipv6" "$proxied" "$interval" "$token_file" &&
+                den_ddns_sync_committed ;;
+        *) usage_error '未知 DDNS 操作' ;;
+    esac
 }
 
 install_role() {
@@ -500,6 +584,7 @@ den_cmd_uninstall() (
         fi
     fi
     if den_detect_os >/dev/null 2>&1; then den_detect_init >/dev/null 2>&1 || true; fi
+    den_ddns_remove_service || return 1
     local svc tproxy_sh=${DEN_CLIENT_TPROXY_SCRIPT:-$DEN_ETC_DIR/tproxy-route.sh}
     local relay_sh=${DEN_RELAY_NFT_SCRIPT:-$DEN_ETC_DIR/relay-nft.sh} nft=${DEN_NFT_BIN:-nft}
     local cron=${DEN_RELAY_CRON_FILE:-/etc/crontabs/root} nginx_conf=${DEN_NGINX_CONF:-/etc/nginx/conf.d/den.conf}
@@ -699,7 +784,8 @@ den_main() {
         update) [[ $# == 0 ]] || usage_error '多余参数'; den_cmd_update; return ;;
         uninstall) den_cmd_uninstall "$@"; return ;;
         rproxy|fwd0) den_home_command "$cmd" "$@"; return ;;
-        user|node|rules|forward|cert) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
+        ddns) den_ddns_command "$@"; return ;;
+        user|node|rules|forward|cert|adblock) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
         help|-h|--help|version|-v|--version|platform|menu|status|apply)
             [[ $# == 0 ]] || usage_error '多余参数'; sub='' ;;
         *) usage_error '未知命令' ;;
@@ -744,6 +830,8 @@ den_main() {
         cert:issue:0) den_load_state client || return 1 ;;
         forward:list:0|forward:add:4|forward:del:1|forward:refresh:0) den_load_state relay || return 1 ;;
         node:list:0|node:import:2|node:add:[45]|node:use:1|node:del:[12]|node:ping:1) den_load_state client || return 1 ;;
+        adblock:enable:0|adblock:disable:0|adblock:status:0|adblock:list:0|adblock:allow:1|adblock:unallow:1|adblock:block:1|adblock:unblock:1)
+            den_load_state client || return 1 ;;
         status::0|apply::0|rules:update:0) den_load_state || return 1 ;;
         *) usage_error '未知命令或参数错误' ;;
     esac
@@ -753,6 +841,7 @@ den_main() {
         user:show) if [[ $qr == 1 ]]; then set -- "$@" --qr; fi; "den_${role}_share_info" "$state" "$@" ;;
         node:list) den_client_node_list "$state" | den_redact ;;
         node:ping) den_client_node_ping "$state" "$1" ;;
+        adblock:list|adblock:status) "den_client_adblock_$sub" "$state" ;;
         *) den_check_platform || return 1
             case $cmd:$sub in
                 cert:import)
@@ -777,6 +866,7 @@ den_main() {
                 node:add) den_cmd_node_add "$1" "$2" "$3" "$4" "${5:-}" "$primary" ;;
                 node:use) den_cmd_node_use "$@" ;;
                 node:del) den_cmd_node_del "$@" ;;
+                adblock:*) den_change "den_client_adblock_$sub" "$@" ;;
             esac ;;
     esac
 }
