@@ -21,6 +21,9 @@ den_detect_os() {
     if [[ "$id" == debian && ( "$version" == 13 || "$version" == 13.* || "$codename" == trixie ) ]]; then
         DEN_OS_VERSION=13
         DEN_PKG_MGR=apt
+    elif [[ ${1:-} == kernel && $id == debian ]]; then
+        DEN_OS_VERSION=${version%%.*}
+        DEN_PKG_MGR=apt
     elif [[ "$id" == alpine && "$version" == 3.* ]]; then
         DEN_OS_VERSION="$version"
         DEN_PKG_MGR=apk

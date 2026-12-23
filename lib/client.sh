@@ -236,11 +236,20 @@ den_client_render() (
     local nft=${DEN_NFT_BIN:-nft} ip=${DEN_IP_BIN:-ip} xray=${DEN_XRAY_BIN:-xray} mos=${DEN_MOSDNS_BIN:-mosdns}
     local units suffix mode name unit bin args server
     local wireguard=false wg_if wg_net wg_info
+    local flowtable cake bandwidth qdisc=fq tc=${DEN_TC_BIN:-tc}
     local adblock=false allow_file=${DEN_CLIENT_ADBLOCK_ALLOW_FILE:-$DEN_ETC_DIR/adblock-allow.txt}
     local block_file=${DEN_CLIENT_ADBLOCK_BLOCK_FILE:-$DEN_ETC_DIR/adblock-block.txt}
     umask 077
     _den_client_check "$state" || return 1
     ipv6=$(jq -r '.client.ipv6' "$state") || return 1
+    flowtable=$(jq -r '.client.perf.flowtable==true' "$state") || return 1
+    cake=$(jq -r '.client.perf.cake==true' "$state") || return 1
+    if [[ $cake == true ]]; then
+        [[ $tc =~ ^[a-zA-Z0-9_./+-]+$ ]] || return 1
+        bandwidth=$(jq -r '.client.perf.cakeBandwidth // ""' "$state") || return 1
+        if [[ -n $bandwidth ]]; then bandwidth=" bandwidth $bandwidth"; fi
+        qdisc=cake
+    fi
     case ${DEN_INIT:-} in
         systemd) units=${DEN_CLIENT_UNIT_DIR_SYSTEMD:-/etc/systemd/system}; suffix=.service; mode=0644 ;;
         openrc) units=${DEN_CLIENT_UNIT_DIR_OPENRC:-/etc/init.d}; suffix=''; mode=0755 ;;
@@ -478,6 +487,16 @@ EOF
 table inet den_tproxy {}
 flush table inet den_tproxy
 table inet den_tproxy {
+EOF
+    if [[ $flowtable == true ]]; then
+        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
+    flowtable den_ft {
+        hook ingress priority filter;
+        devices = { "$iface" };
+    }
+EOF
+    fi
+    cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
 EOF
@@ -530,11 +549,21 @@ EOF
         meta l4proto { tcp, udp } meta mark set $fw tproxy ip6 to [::1]:$port accept
     }
 EOF
-    elif [[ $ipv6 == false ]]; then
-        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
+    fi
+    if [[ $ipv6 == false || $flowtable == true ]]; then
+        cat >> "$stage/nft-tproxy.conf" <<'EOF' || return 1
     chain forward {
         type filter hook forward priority filter; policy accept;
-        meta nfproto ipv6 ip6 daddr != $reserved6 counter reject
+EOF
+        if [[ $ipv6 == false ]]; then
+            printf '        meta nfproto ipv6 ip6 daddr != %s counter reject\n' "$reserved6" >> "$stage/nft-tproxy.conf" || return 1
+        fi
+        if [[ $flowtable == true ]]; then
+            local protocol='ip protocol'
+            if [[ $ipv6 == true ]]; then protocol='meta l4proto'; fi
+            printf '        %s { tcp, udp } ct state established flow add @den_ft\n' "$protocol" >> "$stage/nft-tproxy.conf" || return 1
+        fi
+        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
     }
 EOF
     fi
@@ -568,9 +597,18 @@ EOF
     fi
     cat >> "$stage/tproxy-route.sh" <<EOF || return 1
         $nft -f $nc || { "\$0" stop; exit 1; }
+EOF
+    if [[ $cake == true ]]; then
+        printf '        %s qdisc replace dev %s root cake%s besteffort nat wash || { "$0" stop; exit 1; }\n' \
+            "$tc" "$iface" "$bandwidth" >> "$stage/tproxy-route.sh" || return 1
+    fi
+    cat >> "$stage/tproxy-route.sh" <<EOF || return 1
         ;;
     stop)
 EOF
+    if [[ $cake == true ]]; then
+        printf '        %s qdisc del dev %s root 2>/dev/null || true\n' "$tc" "$iface" >> "$stage/tproxy-route.sh" || return 1
+    fi
     if [[ $ipv6 == true ]]; then
         cat >> "$stage/tproxy-route.sh" <<EOF || return 1
         existing6=\$($ip -6 rule show fwmark $fw lookup $table 2>/dev/null || true)
@@ -594,7 +632,7 @@ net.ipv4.ip_forward=1
 net.ipv4.conf.all.send_redirects=0
 net.ipv4.conf.default.send_redirects=0
 net.ipv4.conf.$iface.send_redirects=0
-net.core.default_qdisc=fq
+net.core.default_qdisc=$qdisc
 net.ipv4.tcp_congestion_control=bbr
 net.core.rmem_default=262144
 net.core.wmem_default=262144

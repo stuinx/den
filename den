@@ -9,7 +9,7 @@ DEN_BIN=${DEN_BIN:-${lib%/lib}/den}
 source "$lib/common.sh"
 source "$lib/platform.sh"
 source "$lib/service.sh"
-for module in state txn assets server landing relay client ddns wg menu; do source "$lib/$module.sh"; done
+for module in state txn assets server landing relay client ddns wg perf menu; do source "$lib/$module.sh"; done
 
 usage() {
     cat <<'EOF'
@@ -40,6 +40,12 @@ usage() {
   den wg enable --endpoint host [--listen-port 51820] [--public-port 51820] [--subnet 172.16.66.1/24] [--mtu 1420] [--iface wg0]
   den wg disable | status (client)
   den wg peer list | add name [--address ip/32] [--public-key key] | del name | show [name] [--qr]
+  den perf status (client)
+  den perf flowtable enable | disable (client)
+  den perf cake enable [--bandwidth rate] | disable (client)
+  den kernel status
+  den kernel install zabbly --yes
+  den kernel install xanmod [--variant x64v1|x64v2|x64v3|x64v4] --yes
 EOF
 }
 
@@ -77,6 +83,9 @@ den_activate() {
     for service in "$@"; do
         if [[ $service == den-wg ]]; then : > "$DEN_TXN_DIR/client-wg-starting" || return 1; fi
         den_svc_enable "$service" || return 1
+        if [[ $service == den-tproxy && -n ${cake_iface:-} ]]; then
+            printf '%s\n' "$cake_iface" > "$DEN_TXN_DIR/client-cake-starting" || return 1
+        fi
         if [[ $service == nginx ]]; then
             den_svc_reload nginx || den_svc_restart nginx || return 1
         else
@@ -99,6 +108,7 @@ den_server_activate() {
 den_client_activate() {
     local was_ipv6=false ipv6=false
     local old_wg_if='' wg_if='' wg_script=${DEN_WG_SCRIPT:-$DEN_ETC_DIR/wg-route.sh} ip=${DEN_IP_BIN:-ip}
+    local old_cake_iface='' cake_iface qdisc
     if jq -e '.client.ipv6==true' "$DEN_TXN_BACKUP_DIR/state" >/dev/null 2>&1; then was_ipv6=true; fi
     if jq -e '.client.ipv6==true' "$candidate" >/dev/null; then ipv6=true; fi
     # 服务重启时会使用已替换的脚本，旧脚本的 IPv6 stop 不一定能执行。
@@ -107,7 +117,9 @@ den_client_activate() {
     fi
     if [[ -f $DEN_TXN_BACKUP_DIR/state ]]; then
         old_wg_if=$(jq -r '.client.wireguard | if .enabled==true then .interface else "" end' "$DEN_TXN_BACKUP_DIR/state") || return 1
+        old_cake_iface=$(jq -r '.client | if .perf.cake==true then .lanInterface else "" end' "$DEN_TXN_BACKUP_DIR/state") || return 1
     fi
+    cake_iface=$(jq -r '.client | if .perf.cake==true then .lanInterface else "" end' "$candidate") || return 1
     wg_if=$(jq -r '.client.wireguard | if .enabled==true then .interface else "" end' "$candidate") || return 1
     set -- den-xray den-mosdns den-tproxy
     if [[ -n $wg_if || -n $old_wg_if ]]; then
@@ -121,7 +133,16 @@ den_client_activate() {
             den_service_stop_disable den-wg && "$wg_script" stop || return 1
         fi
     fi
+    if [[ -n $old_cake_iface || -n $cake_iface ]]; then
+        qdisc=$("${DEN_SYSCTL_CMD:-sysctl}" -n net.core.default_qdisc) || return 1
+        [[ $qdisc =~ ^[a-zA-Z0-9_]+$ ]] || return 1
+        printf '%s\n' "$qdisc" > "$DEN_TXN_DIR/client-default-qdisc" || return 1
+    fi
     den_activate "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}" "$@" || return 1
+    # 重启使用已替换的脚本，关闭 CAKE 后由事务清理旧接口。
+    if [[ -n $old_cake_iface && $old_cake_iface != "$cake_iface" ]]; then
+        "${DEN_TC_BIN:-tc}" qdisc del dev "$old_cake_iface" root 2>/dev/null || true
+    fi
     if [[ $was_ipv6 == true && $ipv6 == false ]]; then den_client_ipv6_route_clear || return 1; fi
 }
 
@@ -243,7 +264,16 @@ _den_client_rollback_hook() {
     return "$failed"
 }
 
-_den_client_wg_before_restore() {
+_den_client_before_restore() {
+    local iface qdisc
+    if [[ -s $DEN_TXN_DIR/client-default-qdisc ]]; then
+        IFS= read -r qdisc < "$DEN_TXN_DIR/client-default-qdisc" &&
+            "${DEN_SYSCTL_CMD:-sysctl}" -w "net.core.default_qdisc=$qdisc" >/dev/null || return 1
+    fi
+    if [[ -s $DEN_TXN_DIR/client-cake-starting ]]; then
+        IFS= read -r iface < "$DEN_TXN_DIR/client-cake-starting" || return 1
+        "${DEN_TC_BIN:-tc}" qdisc del dev "$iface" root 2>/dev/null || true
+    fi
     [[ -f $DEN_TXN_DIR/client-wg-starting ]] || return 0
     if den_svc_is_active den-wg >/dev/null 2>&1; then den_svc_stop den-wg || return 1; fi
     "${DEN_WG_SCRIPT:-$DEN_ETC_DIR/wg-route.sh}" stop || return 1
@@ -343,13 +373,13 @@ den_activate_checked() {
 }
 
 den_change() (
-    local action=$1 work next node
+    local action=$1 work next node probe_iface
     local wg_key_dest='' before_restore=''
     shift
     umask 077
     work=$(mktemp -d "${TMPDIR:-/tmp}/den-cli.XXXXXXXX") || return 1
     trap 'rm -rf "$work"' EXIT
-    if [[ $role == client ]]; then before_restore=_den_client_wg_before_restore; fi
+    if [[ $role == client ]]; then before_restore=_den_client_before_restore; fi
     case $action in
         wg_*|den_client_wg_*)
             if [[ -e $DEN_TXN_JOURNAL ]]; then
@@ -396,6 +426,17 @@ den_change() (
         apply) cp "$work/base" "$next" || return 1 ;;
         wg_enable|wg_peer_add) "_den_${action}_candidate" "$@" || return 1 ;;
         node_add) den_client_node_add "$work/base" "$1" "$next" "$2" || usage_error '节点无效或重复' ;;
+        den_client_perf_flowtable_set)
+            if [[ $1 == true ]]; then
+                probe_iface=$(jq -er '.client.lanInterface' "$work/base") || return 1
+                den_perf_probe_flowtable "$probe_iface" || { den_log_error '此环境不支持 nftables flowtable'; return 1; }
+            fi
+            "$action" "$work/base" "$@" "$next" || return 1 ;;
+        den_client_perf_cake_set)
+            if [[ $1 == true ]]; then
+                den_perf_probe_cake || { den_log_error '此环境不支持 CAKE（需要 tc 和 sch_cake）'; return 1; }
+            fi
+            "$action" "$work/base" "$@" "$next" || return 1 ;;
         den_client_adblock_*|den_ddns_*|den_client_wg_*) "$action" "$work/base" "$@" "$next" || return 1 ;;
         *) "$action" "$work/base" "$@" "$next" || usage_error '用户、节点或转发规则无效，请检查标识、端口及替代主节点' ;;
     esac
@@ -440,7 +481,8 @@ den_cmd_status() {
                 "FWD0: \(if .fwd0.enabled then "\(.fwd0.listenPort) -> \(.fwd0.publicHost):\(.fwd0.publicPort) TLS 用户数 \(.fwd0.users|length)" else "off" end)"' "$state" || return 1
             den_client_resolve_dns_mode "$state" | awk -F'|' '{print "国外 DNS: "$1 ($3==""?"":" ("$3")")}' || return 1
             den_client_adblock_status "$state" || return 1
-            if jq -e '.client|has("wireguard")' "$state" >/dev/null; then den_client_wg_status "$state" || return 1; fi ;;
+            if jq -e '.client|has("wireguard")' "$state" >/dev/null; then den_client_wg_status "$state" || return 1; fi
+            if jq -e '.client|has("perf")' "$state" >/dev/null; then den_client_perf_status "$state" || return 1; fi ;;
         server) jq -r '"用户数: \(.server.users|length)"' "$state" || return 1 ;;
         landing)
             jq -r '.landing | "域名: \(.domain)\n监听端口: \(.listenPort)\n公网端口: \(.publicPort)",
@@ -477,6 +519,57 @@ den_cmd_rules_update() {
         fi
         (den_svc_restart den-xray && den_svc_restart den-mosdns) 2>&1 | den_redact >&2
     fi
+}
+
+den_perf_command() {
+    local feature=${1:-} operation=${2:-} enabled=false
+    if [[ $feature == status ]]; then
+        [[ $# == 1 ]] || usage_error 'perf status 参数错误'
+        den_load_state client && den_client_perf_status "$state"
+        return
+    fi
+    case $feature:$operation in
+        flowtable:enable|cake:enable) enabled=true ;;
+        flowtable:disable|cake:disable) ;;
+        *) usage_error '未知 perf 操作' ;;
+    esac
+    shift 2
+    if [[ $# != 0 ]]; then
+        [[ $feature == cake && $operation == enable && $# == 2 && $1 == --bandwidth &&
+           $2 =~ ^[1-9][0-9]*[kKmMgG]?bit$ ]] || usage_error 'CAKE 带宽或 perf 参数无效'
+        shift
+    fi
+    den_load_state client || return 1
+    den_require_root
+    den_check_platform && den_change "den_client_perf_${feature}_set" "$enabled" "$@"
+}
+
+den_kernel_command() {
+    local operation=${1:-} kind=${2:-} yes=false variant=''
+    case $operation in
+        status) [[ $# == 1 ]] || usage_error 'kernel status 参数错误'; den_kernel_status; return ;;
+        install) [[ $kind == zabbly || $kind == xanmod ]] || usage_error '请选择 zabbly 或 xanmod' ;;
+        *) usage_error '未知 kernel 操作' ;;
+    esac
+    shift 2
+    while (( $# > 0 )); do
+        case $1 in
+            --yes)
+                [[ $yes == false ]] || usage_error '重复指定 --yes'
+                yes=true ;;
+            --variant)
+                [[ $kind == xanmod && -z $variant ]] || usage_error '仅 XanMod 可指定一次 --variant'
+                case ${2:-} in
+                    x64v1|x64v2|x64v3|x64v4) variant=$2; shift ;;
+                    *) usage_error 'XanMod variant 无效' ;;
+                esac ;;
+            *) usage_error '未知 kernel install 参数' ;;
+        esac
+        shift
+    done
+    [[ $yes == true ]] || usage_error '安装自定义内核需要 --yes'
+    den_require_root
+    den_detect_os kernel && den_detect_arch && den_kernel_install "$kind" "$variant"
 }
 
 den_ddns_command() {
@@ -973,6 +1066,8 @@ den_main() {
         rproxy|fwd0) den_home_command "$cmd" "$@"; return ;;
         ddns) den_ddns_command "$@"; return ;;
         wg) den_wg_command "$@"; return ;;
+        perf) den_perf_command "$@"; return ;;
+        kernel) den_kernel_command "$@"; return ;;
         user|node|rules|forward|cert|adblock|ipv6) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
         help|-h|--help|version|-v|--version|platform|menu|status|apply)
             [[ $# == 0 ]] || usage_error '多余参数'; sub='' ;;

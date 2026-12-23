@@ -121,8 +121,14 @@ den_state_validate() {
         def node: type == "object" and (.tag | text and test("\\A[a-zA-Z0-9_-]+\\z"))
             and (.domain | domain) and (.port | port) and (.uuid | uuid) and (.path | path)
             and ((has("hasDoH")|not) or (.hasDoH|type=="boolean")) and .protocol == "vless" and .transport == "xhttp" and .tls == true and (.sni | token);
+        def perf: type=="object"
+            and ((has("flowtable")|not) or (.flowtable|type=="boolean"))
+            and ((has("cake")|not) or (.cake|type=="boolean"))
+            and ((has("cakeBandwidth")|not) or
+                (.cakeBandwidth | type=="string" and (.=="" or test("\\A[1-9][0-9]*[kKmMgG]?bit\\z"))));
         def client: type == "object" and ipv6_option and (.lanInterface | token) and (.lanCidr | cidr)
             and feature("rproxyC";rpc) and feature("fwd0";fwd0)
+            and ((has("perf")|not) or (.perf|perf))
             and ((has("wireguard")|not) or (.wireguard|type=="object"))
             and (. as $client | .wireguard.enabled!=true or feature("wireguard";wg($client)))
             and ((has("adblock")|not) or (.adblock|adblock))
