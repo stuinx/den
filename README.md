@@ -127,6 +127,12 @@ DEN_MIRROR_PREFIX="https://mirror.example.com/" \
 # - relay 上的 RproxyS 无需存放 CF Token，复制上述证书后通过 --cert/--key 或 den cert import 导入
 ./den cert issue --domain home.example.com --cf-token "<CF_TOKEN>"
 
+# 可选：配置 SSH 推送目标，续签后自动同步到 relay (RproxyS) 或 landing（失败仅告警，不影响本机）
+./den cert sync add relay1 root@192.0.2.20 --port 22
+./den cert sync list
+./den cert sync run
+./den cert sync del relay1
+
 # 回家代理 FWD0（固定 VLESS + XHTTP + TLS；已申请证书可省略 --cert/--key）
 ./den fwd0 enable --domain home.example.com \
   --public-host 192.0.2.20 --public-port 21443 --listen-port 18443 \

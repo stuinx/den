@@ -47,10 +47,13 @@ check grep -Fq -- '--issue --dns dns_cf -d *.srv.example.com -d *.example.com -d
 check grep -Fq -- '--install-cert -d *.srv.example.com ' "$tmp/acme-calls"
 check grep -Fq 'den_server_cert_renew_hook' "$tmp/acme-calls"
 
-# 2. client cert issue + FWD0 auto-reuse + menu 14 + 3-node client observatory + socks-dns balancerTag + status line
-export DEN_ETC_DIR=$tmp/client DEN_CERT_DIR=$tmp/client/ssl
+# 2. client cert issue + FWD0 auto-reuse + menu 14/15 + SSH cert sync + renew hook + client wizard + 3-node observatory
+export DEN_ETC_DIR=$tmp/client DEN_CERT_DIR=$tmp/client/ssl DEN_CERT_SYNC_FILE=$tmp/client/cert-sync.tsv
 export DEN_CLIENT_XRAY_CONF=$tmp/client/xray.json DEN_CLIENT_MOSDNS_CONF=$tmp/client/mos.yaml
 export DEN_CLIENT_NFT_CONF=$tmp/client/nft.conf DEN_CLIENT_TPROXY_SCRIPT=$tmp/client/route.sh
+printf '%s\n' '#!/bin/sh' 'echo "$*" >> "$TMPDIR/ssh-calls"' 'if [ -f "$TMPDIR/ssh-fail" ]; then exit 1; fi' 'mkdir -p "$TMPDIR/ssh-recv"' 'tar -xf - -C "$TMPDIR/ssh-recv"' > "$tmp/ssh-mock"
+chmod 755 "$tmp/ssh-mock"
+export DEN_SSH_BIN=$tmp/ssh-mock
 check run 0 install --role client --lan-iface eth0 --lan-cidr 10.0.0.0/24 --skip-assets
 : > "$tmp/acme-calls"
 check run 0 cert issue --domain home.example.com --cf-token fixture-tok
@@ -63,13 +66,49 @@ check jq -e --arg c "$DEN_CERT_DIR/fullchain.pem" --arg k "$DEN_CERT_DIR/privkey
 : > "$tmp/acme-calls"
 check run 0 menu <<<$'14\nhome2.example.com\nfixture-tok\n0\n'
 check grep -Fq -- '--issue --dns dns_cf -d *.home2.example.com -d *.example.com -d example.com' "$tmp/acme-calls"
-# relay rejects cert issue (must import cert)
+# SSH cert sync add/list/run/menu 15/del + renew hook push (non-fatal on SSH failure)
+check run 0 cert sync add relay1 root@192.0.2.20 --port 2222
+check run 0 cert sync list
+check grep -Fxq 'relay1|root@192.0.2.20|2222' out
+: > "$tmp/ssh-calls"
+rm -rf "$tmp/ssh-recv"
+check run 0 cert sync run relay1
+check grep -Fq -- '-p 2222 -- root@192.0.2.20 ' "$tmp/ssh-calls"
+check grep -Fq 'den cert import --cert' "$tmp/ssh-calls"
+check cmp "$DEN_CERT_DIR/fullchain.pem" "$tmp/ssh-recv/fullchain.pem"
+check cmp "$DEN_CERT_DIR/privkey.pem" "$tmp/ssh-recv/privkey.pem"
+: > "$tmp/ssh-calls"
+source "$root/lib/common.sh"
+source "$root/lib/platform.sh"
+source "$root/lib/service.sh"
+source "$root/lib/state.sh"
+source "$root/lib/txn.sh"
+source "$root/lib/server.sh"
+echo renewed-cert > "$tmp/new-c"
+echo renewed-cert > "$tmp/new-k"
+touch "$tmp/ssh-fail"
+check env DEN_INIT=systemd bash -c 'source "$1/lib/common.sh"; source "$1/lib/platform.sh"; source "$1/lib/service.sh"; source "$1/lib/state.sh"; source "$1/lib/txn.sh"; source "$1/lib/server.sh"; den_client_cert_renew_hook "$2" "$3" "$4" "$5"' _ "$root" "$tmp/new-c" "$tmp/new-k" "$DEN_CERT_DIR/fullchain.pem" "$DEN_CERT_DIR/privkey.pem"
+rm "$tmp/ssh-fail"
+check cmp "$tmp/new-c" "$DEN_CERT_DIR/fullchain.pem"
+check grep -Fq -- 'root@192.0.2.20' "$tmp/ssh-calls"
+check run 0 menu <<<$'15\n1\n3\nrelay1\n0\n0\n'
+check run 0 cert sync list
+check test ! -s out
+# relay rejects cert issue and cert sync
 export DEN_ETC_DIR=$tmp/relay-no-cf DEN_CERT_DIR=$tmp/relay-no-cf/ssl
 export DEN_RELAY_XRAY_CONF=$tmp/relay-no-cf/xray.json DEN_RELAY_NFT_CONF=$tmp/relay-no-cf/nft.conf
 export DEN_RELAY_NFT_SCRIPT=$tmp/relay-no-cf/relay-nft.sh DEN_RELAY_RUNTIME_FILE=$tmp/relay-no-cf/runtime.json
 export DEN_RELAY_DNS_CACHE=$tmp/relay-no-cf/dns.tsv
 check run 0 install --role relay --engine auto --skip-assets
 check run 1 cert issue --domain r.example.com --cf-token fixture-tok
+check run 2 cert sync list
+# client wizard optional SSL cert step
+export DEN_ETC_DIR=$tmp/wiz-client DEN_CERT_DIR=$tmp/wiz-client/ssl
+export DEN_CLIENT_XRAY_CONF=$tmp/wiz-client/xray.json DEN_CLIENT_MOSDNS_CONF=$tmp/wiz-client/mos.yaml
+export DEN_CLIENT_NFT_CONF=$tmp/wiz-client/nft.conf DEN_CLIENT_TPROXY_SCRIPT=$tmp/wiz-client/route.sh
+: > "$tmp/acme-calls"
+check run 0 install --wizard --skip-assets <<<$'2\neth0\n10.0.0.0/24\n\nn\ny\nwiz.example.com\nfixture-tok\n'
+check grep -Fq -- '--issue --dns dns_cf -d *.wiz.example.com -d *.example.com -d example.com' "$tmp/acme-calls"
 export DEN_ETC_DIR=$tmp/client DEN_CERT_DIR=$tmp/client/ssl
 check run 0 node add n1 n1.example.com:443 "$uuid" /n1 --no-doh --primary
 check run 0 node add n2 n2.example.com:443 "$uuid2" /n2 --no-doh

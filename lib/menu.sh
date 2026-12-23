@@ -24,7 +24,8 @@ den_menu_server() {
     local choice id uuid
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出用户  3) 查看用户配对信息与二维码' \
-            '4) 新增用户  5) 删除用户  6) 应用当前配置  7) 导入/更换证书  0) 退出' >&2
+            '4) 新增用户  5) 删除用户  6) 应用当前配置  7) 导入/更换证书' \
+            '8) 更新 den  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -37,6 +38,7 @@ den_menu_server() {
             5) den_menu_read user_id id || return 0; den_menu_run user del "$id" ;;
             6) den_menu_run apply ;;
             7) den_menu_cert_import ;;
+            8) den_menu_run update ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -46,7 +48,8 @@ den_menu_landing() {
     local choice id uuid
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出用户  3) 查看用户配对信息与二维码' \
-            '4) 新增用户  5) 删除用户  6) 导入/更换证书  7) 应用当前配置  0) 退出' >&2
+            '4) 新增用户  5) 删除用户  6) 导入/更换证书  7) 应用当前配置' \
+            '8) 更新 den  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -59,6 +62,7 @@ den_menu_landing() {
             5) den_menu_read user_id id || return 0; den_menu_run user del "$id" ;;
             6) den_menu_cert_import ;;
             7) den_menu_run apply ;;
+            8) den_menu_run update ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -117,7 +121,7 @@ den_menu_relay() {
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出 L4 转发  3) 新增 L4 转发  4) 删除 L4 转发' \
             '5) 刷新域名转发  6) 内网穿透服务端 (RproxyS)  7) 导入/更换 RproxyS 证书' \
-            '8) 应用当前配置  0) 退出' >&2
+            '8) 应用当前配置  9) 更新 den  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -137,6 +141,7 @@ den_menu_relay() {
             6) den_menu_relay_rproxy ;;
             7) den_menu_cert_import ;;
             8) den_menu_run apply ;;
+            9) den_menu_run update ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -216,6 +221,28 @@ den_menu_client_fwd0() {
     done
 }
 
+den_menu_cert_sync() {
+    local sub name target port
+    while :; do
+        printf '%s\n' '1) 列出同步目标  2) 新增同步目标  3) 删除同步目标  4) 立即同步证书  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run cert sync list ;;
+            2)
+                den_menu_read '名称（如 relay1）' name &&
+                    den_menu_read 'SSH 目标（如 root@192.0.2.1）' target &&
+                    den_menu_read 'SSH 端口 [22]' port || return 0
+                den_menu_run cert sync add "$name" "$target" --port "${port:-22}" ;;
+            3) den_menu_read 名称 name || return 0; den_menu_run cert sync del "$name" ;;
+            4)
+                den_menu_read '目标名称（留空全部同步）' name || return 0
+                if [[ -n $name ]]; then den_menu_run cert sync run "$name"; else den_menu_run cert sync run; fi ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+}
+
 den_menu_client() {
     local choice mode tag uri endpoint uuid path sni answer replacement domain token
     while :; do
@@ -224,7 +251,8 @@ den_menu_client() {
             '7) 删除节点  8) 更新分流规则  9) 应用当前配置' \
             '10) 新增落地节点（无 DoH）  11) 内网穿透客户端 (RproxyC)' \
             '12) 回家代理 (FWD0)  13) 导入/更换 FWD0 证书' \
-            '14) 申请 SSL 证书 (Cloudflare DNS-01)  0) 退出' >&2
+            '14) 申请 SSL 证书 (Cloudflare DNS-01)  15) 证书同步管理 (SSH 推送)' \
+            '16) 更新 den  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -278,6 +306,8 @@ den_menu_client() {
                 den_menu_read '域名（如 home.example.com）' domain &&
                     den_menu_read 'Cloudflare API Token（输入隐藏）' token secret || return 0
                 den_menu_run cert issue --domain "$domain" --cf-token "$token" ;;
+            15) den_menu_cert_sync ;;
+            16) den_menu_run update ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -308,7 +338,7 @@ den_menu_ensure_acme() { den_ensure_acme "$@"; }
 
 den_menu_install_wizard() {
     local skip_opt=() choice endpoint cert_mode token cert key user domain listen public host cp
-    local iface='' default_iface='' default_cidr='' cidr dns add_node tag uri no_doh engine_choice engine args
+    local iface='' default_iface='' default_cidr='' cidr dns add_node tag uri no_doh add_cert cert_domain='' cert_token='' engine_choice engine args
     if [[ ${1:-} == --skip-assets ]]; then skip_opt=(--skip-assets); fi
     printf '%s\n' '=== den 交互安装向导 ===' \
         '1) server' \
@@ -370,6 +400,12 @@ den_menu_install_wizard() {
                     den_menu_read '无 DoH 落地/中转节点？(y/N) [N]' no_doh || return 1
                 args+=(--uri "$uri" --tag "$tag")
                 if [[ $no_doh == [yY] ]]; then args+=(--no-doh); fi
+            fi
+            den_menu_read '现在申请 SSL 证书（供 FWD0/RproxyS 使用）？(y/N) [N]' add_cert || return 0
+            if [[ $add_cert == [yY] ]]; then
+                den_menu_read '域名（如 home.example.com）' cert_domain &&
+                    den_menu_read 'Cloudflare API Token（输入隐藏）' cert_token secret || return 1
+                [[ -n $cert_domain && -n $cert_token ]] || { den_log_error '域名和 Token 不能为空'; return 1; }
             fi ;;
         3)
             den_menu_read '落地证书域名（SNI）' domain || return 1
@@ -420,7 +456,10 @@ den_menu_install_wizard() {
         *) den_log_error '非法角色'; return 1 ;;
     esac
     if (( ${#skip_opt[@]} )); then args+=("${skip_opt[@]}"); fi
-    den_main "${args[@]}"
+    den_main "${args[@]}" || return 1
+    if [[ -n $cert_domain && -n $cert_token ]]; then
+        den_main cert issue --domain "$cert_domain" --cf-token "$cert_token"
+    fi
 }
 
 den_cmd_menu() {

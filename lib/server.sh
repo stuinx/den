@@ -375,9 +375,98 @@ _den_cert_issue() (
         --reloadcmd "$hook" >/dev/null 2>&1
 )
 
-den_server_cert_renew_hook() { _den_cert_replace server 1 "$@"; }
+_den_cert_sync_file() { printf '%s\n' "${DEN_CERT_SYNC_FILE:-$DEN_ETC_DIR/cert-sync.tsv}"; }
+
+den_cert_sync_list() {
+    local file
+    file=$(_den_cert_sync_file)
+    [[ -f $file ]] || return 0
+    awk -F '\t' 'NF==3 {print $1 "|" $2 "|" $3}' "$file"
+}
+
+den_cert_sync_add() (
+    local name=${1:-} target=${2:-} port=${3:-22} file tmp
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || { den_log_error '非法同步目标名称'; return 1; }
+    [[ $target =~ ^[A-Za-z0-9._@:-]+$ && $target != -* ]] || { den_log_error '非法 SSH 目标'; return 1; }
+    [[ $port =~ ^[1-9][0-9]{0,4}$ && $port -le 65535 ]] || { den_log_error '非法 SSH 端口'; return 1; }
+    file=$(_den_cert_sync_file)
+    mkdir -p "$(dirname "$file")" || return 1
+    if [[ -f $file ]] && awk -F '\t' -v n="$name" '$1==n {found=1} END {exit !found}' "$file"; then
+        den_log_error "同步目标已存在: $name"
+        return 1
+    fi
+    umask 077
+    tmp=$(mktemp "${TMPDIR:-/tmp}/den-sync.XXXXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    if [[ -f $file ]]; then cat "$file" > "$tmp" || return 1; fi
+    printf '%s\t%s\t%s\n' "$name" "$target" "$port" >> "$tmp" &&
+        den_atomic_write_file "$file" "$tmp" 0600
+)
+
+den_cert_sync_del() (
+    local name=${1:-} file tmp
+    [[ $name =~ ^[A-Za-z0-9_-]+$ ]] || return 1
+    file=$(_den_cert_sync_file)
+    [[ -f $file ]] && awk -F '\t' -v n="$name" '$1==n {found=1} END {exit !found}' "$file" || {
+        den_log_error "同步目标不存在: $name"
+        return 1
+    }
+    umask 077
+    tmp=$(mktemp "${TMPDIR:-/tmp}/den-sync.XXXXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    awk -F '\t' -v n="$name" '$1!=n' "$file" > "$tmp" &&
+        den_atomic_write_file "$file" "$tmp" 0600
+)
+
+den_cert_sync_push() (
+    local cert=${1:-} key=${2:-} only=${3:-} file ltmp ssh_bin=${DEN_SSH_BIN:-ssh}
+    local name target port matched=0 failed=0 remote_cmd
+    file=$(_den_cert_sync_file)
+    [[ -s $file ]] || {
+        if [[ -n $only ]]; then den_log_error "同步目标不存在: $only"; return 1; fi
+        return 0
+    }
+    _den_cert_pair_check "$cert" "$key" || { den_log_error '证书过期、不可读或私钥不匹配'; return 1; }
+    umask 077
+    ltmp=$(mktemp -d "${TMPDIR:-/tmp}/den-cert-push.XXXXXXXX") || return 1
+    trap 'rm -rf "$ltmp"' EXIT
+    cp "$cert" "$ltmp/fullchain.pem" && cp "$key" "$ltmp/privkey.pem" &&
+        chmod 600 "$ltmp/fullchain.pem" "$ltmp/privkey.pem" || return 1
+    remote_cmd='set -eu; umask 077; t=$(mktemp -d); trap "rm -rf \"$t\"" EXIT; tar -xf - -C "$t"; den cert import --cert "$t/fullchain.pem" --key "$t/privkey.pem"'
+    while IFS=$'\t' read -r name target port; do
+        [[ -n $name ]] || continue
+        if [[ -n $only && $name != "$only" ]]; then continue; fi
+        matched=$((matched+1))
+        if tar -C "$ltmp" -cf - fullchain.pem privkey.pem |
+            "$ssh_bin" -o BatchMode=yes -o ConnectTimeout=10 -p "$port" -- "$target" "$remote_cmd" >/dev/null 2>&1; then
+            den_log_info "已同步证书到 $name"
+        else
+            den_log_warn "同步证书到 $name 失败"
+            failed=1
+        fi
+    done < "$file"
+    if [[ -n $only && $matched == 0 ]]; then
+        den_log_error "同步目标不存在: $only"
+        return 1
+    fi
+    [[ $failed == 0 ]]
+)
+
+_den_cert_renew_with_sync() {
+    local kind=$1 dir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl}
+    shift
+    _den_cert_replace "$kind" 1 "$@" || return 1
+    local sync_file
+    sync_file=$(_den_cert_sync_file)
+    if [[ -s $sync_file ]]; then
+        den_cert_sync_push "${3:-$dir/fullchain.pem}" "${4:-$dir/privkey.pem}" ||
+            den_log_warn '部分远端证书同步失败（本机续签已生效）'
+    fi
+}
+
+den_server_cert_renew_hook() { _den_cert_renew_with_sync server "$@"; }
 den_server_cert_import() { _den_cert_replace server 0 "$@"; }
-den_client_cert_renew_hook() { _den_cert_replace client 1 "$@"; }
+den_client_cert_renew_hook() { _den_cert_renew_with_sync client "$@"; }
 
 _den_cert_pair_check() (
     local ssl=${DEN_OPENSSL_BIN:-openssl} pub1 pub2

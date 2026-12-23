@@ -28,7 +28,7 @@ den_landing_user_del() { _den_user_edit landing "$1" "$2" '' "$3"; }
 den_landing_user_list() { _den_landing_check "$1" && jq -r '.landing.users[].id' "$1"; }
 den_landing_cert_import() { _den_cert_replace landing 0 "$@"; }
 den_landing_cert_issue() { _den_cert_issue landing "$@"; }
-den_landing_cert_renew_hook() { _den_cert_replace landing 1 "$@"; }
+den_landing_cert_renew_hook() { _den_cert_renew_with_sync landing "$@"; }
 
 den_landing_share_info() {
     local state=$1 id='' qr=0 bin=${DEN_QRENCODE_BIN:-qrencode} domain listen public host port uuid path link

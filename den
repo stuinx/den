@@ -20,6 +20,7 @@ usage() {
   den install --role relay [--engine auto|nft|xray] [--skip-assets]
   den cert import --cert file --key file
   den cert issue --domain domain --cf-token token (client)
+  den cert sync list | add name ssh_target [--port port] | del name | run [name]
   den rproxy enable (--endpoint domain[:port] | --listen-port port) [--public-port port] [--uuid uuid] [--security tls|none] [--cert file --key file]
   den rproxy enable --server host[:port] --uuid uuid [--security tls|none] [--sni domain]
   den rproxy add name ext_port [target_host target_port] [--proto tcp|udp|tcp,udp] [--tag tag]
@@ -645,6 +646,46 @@ den_home_command() {
     den_check_platform && den_change "${prefix}_$sub" "$@"
 }
 
+den_cert_sync_command() {
+    local sub=${1:-} name='' target='' port=22 cdir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl} c='' k=''
+    (( $# >= 1 )) || usage_error '缺少 cert sync 操作'
+    shift
+    den_load_state || return 1
+    [[ $role == client || $role == server || $role == landing ]] || usage_error 'relay 不支持证书同步推送'
+    case $sub in
+        list)
+            [[ $# == 0 ]] || usage_error '多余参数'
+            den_cert_sync_list ;;
+        add)
+            (( $# == 2 || $# == 4 )) || usage_error '用法: den cert sync add name ssh_target [--port port]'
+            name=$1; target=$2; shift 2
+            if (( $# == 2 )); then
+                [[ $1 == --port ]] || usage_error '非法选项'
+                port=$2
+            fi
+            den_cert_sync_add "$name" "$target" "$port" ;;
+        del)
+            [[ $# == 1 ]] || usage_error '用法: den cert sync del name'
+            den_cert_sync_del "$1" ;;
+        run)
+            (( $# <= 1 )) || usage_error '用法: den cert sync run [name]'
+            if [[ $role == client ]]; then
+                if [[ -f $cdir/fullchain.pem && -f $cdir/privkey.pem ]]; then
+                    c=$cdir/fullchain.pem; k=$cdir/privkey.pem
+                else
+                    c=$(jq -r '.client.fwd0.cert.certFile // ""' "$state") || return 1
+                    k=$(jq -r '.client.fwd0.cert.keyFile // ""' "$state") || return 1
+                fi
+            else
+                c=$(jq -er '.[.role].cert.certFile' "$state") || return 1
+                k=$(jq -er '.[.role].cert.keyFile' "$state") || return 1
+            fi
+            [[ -n $c && -n $k ]] || { den_log_error '未找到本机证书，请先申请或导入'; return 1; }
+            den_cert_sync_push "$c" "$k" "${1:-}" ;;
+        *) usage_error '未知 cert sync 操作' ;;
+    esac
+}
+
 den_main() {
     local doh=true sni='' proto='' public='' cert='' key='' domain='' token='' opts='|' pos=() n=0
     local cmd=${1:-} sub=${2:-} role state primary=0 qr=0 arg
@@ -664,6 +705,7 @@ den_main() {
         *) usage_error '未知命令' ;;
     esac
     case $cmd:$sub in
+        cert:sync) den_cert_sync_command "$@"; return ;;
         help:|-h:|--help:) usage; return ;;
         version:|-v:|--version:) printf 'den %s\n' "$DEN_VERSION"; return ;;
         platform:) den_check_platform || return 1
