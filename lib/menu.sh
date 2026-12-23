@@ -25,7 +25,9 @@ den_menu_server() {
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出用户  3) 查看用户配对信息与二维码' \
             '4) 新增用户  5) 删除用户  6) 应用当前配置  7) 导入/更换证书' \
-            '8) 更新 den  0) 退出' >&2
+            '8) 更新 den' \
+            '9) IPv6 双栈管理  10) Cloudflare DDNS 管理' \
+            '11) 内核状态与自定义内核  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -39,6 +41,9 @@ den_menu_server() {
             6) den_menu_run apply ;;
             7) den_menu_cert_import ;;
             8) den_menu_run update ;;
+            9) den_menu_ipv6 ;;
+            10) den_menu_ddns ;;
+            11) den_menu_kernel ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -49,7 +54,9 @@ den_menu_landing() {
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出用户  3) 查看用户配对信息与二维码' \
             '4) 新增用户  5) 删除用户  6) 导入/更换证书  7) 应用当前配置' \
-            '8) 更新 den  0) 退出' >&2
+            '8) 更新 den' \
+            '9) IPv6 双栈管理  10) Cloudflare DDNS 管理' \
+            '11) 内核状态与自定义内核  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -63,6 +70,9 @@ den_menu_landing() {
             6) den_menu_cert_import ;;
             7) den_menu_run apply ;;
             8) den_menu_run update ;;
+            9) den_menu_ipv6 ;;
+            10) den_menu_ddns ;;
+            11) den_menu_kernel ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -121,7 +131,9 @@ den_menu_relay() {
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出 L4 转发  3) 新增 L4 转发  4) 删除 L4 转发' \
             '5) 刷新域名转发  6) 内网穿透服务端 (RproxyS)  7) 导入/更换 RproxyS 证书' \
-            '8) 应用当前配置  9) 更新 den  0) 退出' >&2
+            '8) 应用当前配置  9) 更新 den' \
+            '10) IPv6 双栈管理  11) Cloudflare DDNS 管理' \
+            '12) 内核状态与自定义内核  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -142,6 +154,9 @@ den_menu_relay() {
             7) den_menu_cert_import ;;
             8) den_menu_run apply ;;
             9) den_menu_run update ;;
+            10) den_menu_ipv6 ;;
+            11) den_menu_ddns ;;
+            12) den_menu_kernel ;;
             *) den_log_error '非法选项' ;;
         esac
     done
@@ -252,7 +267,10 @@ den_menu_client() {
             '10) 新增落地节点（无 DoH）  11) 内网穿透客户端 (RproxyC)' \
             '12) 回家代理 (FWD0)  13) 导入/更换 FWD0 证书' \
             '14) 申请 SSL 证书 (Cloudflare DNS-01)  15) 证书同步管理 (SSH 推送)' \
-            '16) 更新 den  0) 退出' >&2
+            '16) 更新 den' \
+            '17) 去广告管理 (mosdns)  18) WireGuard (wg0) 回家 VPN' \
+            '19) IPv6 双栈管理  20) Cloudflare DDNS 管理' \
+            '21) 性能调优 (flowtable / CAKE)  22) 内核状态与自定义内核  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -308,6 +326,176 @@ den_menu_client() {
                 den_menu_run cert issue --domain "$domain" --cf-token "$token" ;;
             15) den_menu_cert_sync ;;
             16) den_menu_run update ;;
+            17) den_menu_client_adblock ;;
+            18) den_menu_client_wg ;;
+            19) den_menu_ipv6 ;;
+            20) den_menu_ddns ;;
+            21) den_menu_client_perf ;;
+            22) den_menu_kernel ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+}
+
+den_menu_ipv6() {
+    local sub
+    while :; do
+        printf '%s\n' '1) 查看 IPv6 状态  2) 启用 IPv6 双栈  3) 关闭 IPv6  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run ipv6 status ;;
+            2) den_menu_run ipv6 enable ;;
+            3) den_menu_run ipv6 disable ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+}
+
+den_menu_ddns() (
+    set +x
+    local sub domain token ipv4 ipv6 proxied interval args
+    while :; do
+        printf '%s\n' '1) 查看 DDNS 状态  2) 启用/更新 DDNS  3) 停用 DDNS' \
+            '4) 立即同步  5) 强制同步  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run ddns status ;;
+            2)
+                den_menu_read 域名 domain &&
+                    den_menu_read 'Cloudflare API Token（输入隐藏，留空复用已有）' token secret &&
+                    den_menu_read '启用 IPv4？(Y/n)' ipv4 &&
+                    den_menu_read '启用 IPv6？(y/N)' ipv6 &&
+                    den_menu_read '启用 Cloudflare 代理？(y/N)' proxied &&
+                    den_menu_read '同步间隔分钟数 [5]' interval || return 0
+                args=(ddns enable --domain "$domain")
+                if [[ -n $token ]]; then args+=(--cf-token "$token"); fi
+                if [[ $ipv4 == [nN] ]]; then args+=(--no-ipv4); else args+=(--ipv4); fi
+                if [[ $ipv6 == [yY] ]]; then args+=(--ipv6); else args+=(--no-ipv6); fi
+                if [[ $proxied == [yY] ]]; then args+=(--proxied); fi
+                den_menu_run "${args[@]}" --interval "${interval:-5}" ;;
+            3) den_menu_run ddns disable ;;
+            4) den_menu_run ddns run ;;
+            5) den_menu_run ddns run --force ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+)
+
+den_menu_kernel() {
+    local sub variant confirm
+    while :; do
+        printf '%s\n' '1) 查看内核状态  2) 安装 Zabbly 内核 (Debian VM)' \
+            '3) 安装 XanMod 内核 (Debian amd64 VM)  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run kernel status ;;
+            2|3)
+                if [[ $sub == 2 ]]; then
+                    set -- zabbly
+                else
+                    den_menu_read 'variant（x64v1|x64v2|x64v3|x64v4，留空 x64v3）' variant || return 0
+                    set -- xanmod --variant "${variant:-x64v3}"
+                fi
+                if den_menu_read "确认安装 $1 内核？安装后不会自动重启 (y/N)" confirm &&
+                    [[ $confirm == [yY] ]]; then
+                    den_menu_run kernel install "$@" --yes
+                else
+                    printf '%s\n' '已取消安装内核' >&2
+                fi ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+}
+
+den_menu_client_adblock() {
+    local sub domain
+    while :; do
+        printf '%s\n' '1) 查看去广告状态  2) 启用去广告  3) 关闭去广告  4) 查看黑白名单' \
+            '5) 添加白名单  6) 移除白名单  7) 添加黑名单  8) 移除黑名单  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run adblock status ;;
+            2) den_menu_run adblock enable ;;
+            3) den_menu_run adblock disable ;;
+            4) den_menu_run adblock list ;;
+            5|6|7|8)
+                den_menu_read 域名 domain || return 0
+                case $sub in
+                    5) den_menu_run adblock allow "$domain" ;;
+                    6) den_menu_run adblock unallow "$domain" ;;
+                    7) den_menu_run adblock block "$domain" ;;
+                    8) den_menu_run adblock unblock "$domain" ;;
+                esac ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+}
+
+den_menu_client_wg() {
+    local sub endpoint listen public subnet mtu iface name address public_key args
+    while :; do
+        printf '%s\n' '1) 查看 WireGuard 状态  2) 启用/更新 WireGuard  3) 停用 WireGuard' \
+            '4) 列出 Peer  5) 新增 Peer  6) 删除 Peer  7) 查看 Peer 配置与二维码  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run wg status ;;
+            2)
+                den_menu_read 'endpoint（公网地址/域名）' endpoint &&
+                    den_menu_read 'listen_port [51820]' listen &&
+                    den_menu_read 'public_port [51820]' public &&
+                    den_menu_read 'subnet [172.16.66.1/24]' subnet &&
+                    den_menu_read 'mtu [1420]' mtu &&
+                    den_menu_read 'iface [wg0]' iface || return 0
+                args=(wg enable --endpoint "$endpoint")
+                if [[ -n $listen ]]; then args+=(--listen-port "$listen"); fi
+                if [[ -n $public ]]; then args+=(--public-port "$public"); fi
+                if [[ -n $subnet ]]; then args+=(--subnet "$subnet"); fi
+                if [[ -n $mtu ]]; then args+=(--mtu "$mtu"); fi
+                if [[ -n $iface ]]; then args+=(--iface "$iface"); fi
+                den_menu_run "${args[@]}" ;;
+            3) den_menu_run wg disable ;;
+            4) den_menu_run wg peer list ;;
+            5)
+                den_menu_read name name &&
+                    den_menu_read 'address（留空自动分配）' address &&
+                    den_menu_read 'public_key（留空自动生成密钥对）' public_key || return 0
+                args=(wg peer add "$name")
+                if [[ -n $address ]]; then args+=(--address "$address"); fi
+                if [[ -n $public_key ]]; then args+=(--public-key "$public_key"); fi
+                den_menu_run "${args[@]}" ;;
+            6) den_menu_read name name || return 0; den_menu_run wg peer del "$name" ;;
+            7)
+                den_menu_read 'name（留空取首个）' name || return 0
+                args=(wg peer show)
+                if [[ -n $name ]]; then args+=("$name"); fi
+                den_menu_run "${args[@]}" --qr ;;
+            *) den_log_error '非法选项' ;;
+        esac
+    done
+}
+
+den_menu_client_perf() {
+    local sub bw args
+    while :; do
+        printf '%s\n' '1) 查看性能调优状态  2) 启用 flowtable  3) 关闭 flowtable' \
+            '4) 启用 CAKE  5) 关闭 CAKE  0) 返回' >&2
+        den_menu_read 请选择 sub || return 0
+        case $sub in
+            0) return 0 ;;
+            1) den_menu_run perf status ;;
+            2) den_menu_run perf flowtable enable ;;
+            3) den_menu_run perf flowtable disable ;;
+            4)
+                den_menu_read 'bandwidth（如 500mbit，留空不限速）' bw || return 0
+                args=(perf cake enable)
+                if [[ -n $bw ]]; then args+=(--bandwidth "$bw"); fi
+                den_menu_run "${args[@]}" ;;
+            5) den_menu_run perf cake disable ;;
             *) den_log_error '非法选项' ;;
         esac
     done

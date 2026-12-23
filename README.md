@@ -2,7 +2,7 @@
 
 纯 Bash（兼容 Bash 3.2+）编排的四角色代理与内网穿透工具。单一入口 `./den`，终端菜单与 CLI 共用同一套校验、事务渲染、原子切换与回滚逻辑，无 Web UI。
 
-- 设计文档：[第一阶段设计](docs/DESIGN.md)｜[第二阶段设计](docs/DESIGN-PHASE2.md)
+- 设计文档：[第一阶段设计](docs/DESIGN.md)｜[第二阶段设计](docs/DESIGN-PHASE2.md)｜[第三阶段设计](docs/DESIGN-PHASE3.md)
 
 ## 一键安装
 
@@ -165,6 +165,37 @@ DEN_MIRROR_PREFIX="https://mirror.example.com/" \
 
 > 签发证书时自动检测 `PATH` 与 `/root/.acme.sh/acme.sh`，缺失则自动安装官方 `acme.sh` 并设默认 CA 为 Let's Encrypt。
 
+## 第三阶段使用示例
+
+下面的命令也可通过 `den menu` 操作。去广告、WireGuard 和性能调优仅用于 `client`，DDNS、IPv6 和内核管理适用于四个角色。
+
+```bash
+den rules update
+den adblock enable
+den adblock allow login.example.com
+den adblock status
+
+den ddns status
+den ddns enable --domain home.example.com --ipv4 --no-ipv6 --interval 5
+den ddns run --force
+
+den ipv6 status
+den ipv6 enable
+
+den wg enable --endpoint home.example.com
+den wg peer add phone
+den wg peer show phone --qr
+
+den perf flowtable enable
+den perf cake enable --bandwidth 500mbit
+den kernel status
+den kernel install zabbly --yes
+# Debian amd64 VM 也可选用 XanMod
+den kernel install xanmod --variant x64v3 --yes
+```
+
+首次启用 DDNS 时，可在交互菜单隐藏输入 Cloudflare API Token，后续可以留空复用。WireGuard 默认使用 `wg0` 和 UDP `51820`，公网入口需要将对应 UDP 端口转发到 client。由 den 生成密钥的 Peer，其配置和二维码含私钥。自定义内核安装需要 Debian，容器内禁止安装，安装结束后由用户手动重启。
+
 ## 离线包与镜像
 
 安装前可通过环境变量指定本地离线资产目录或镜像前缀（所有来源均校验可信 SHA256）：
@@ -176,13 +207,15 @@ DEN_MIRRORS="https://mirror.example.com/" ./den install --role ...
 
 ## 单元测试
 
-仓库共 10 套离线测试（兼容 macOS Bash 3.2、Debian 13、Alpine 3.22）：
+仓库共 15 套离线测试（兼容 macOS Bash 3.2、Debian 13、Alpine 3.22）：
 
 ```bash
-bash -n den lib/*.sh tests/*.sh && /bin/sh -n install.sh
+for f in den lib/*.sh tests/*.sh; do bash -n "$f" || exit 1; done
+/bin/sh -n install.sh && git diff --check || exit 1
 for t in tests/test_step1.sh tests/test_step2.sh tests/test_step3.sh \
          tests/test_step4.sh tests/test_step5.sh tests/test_step6.sh \
-         tests/test_m1.sh tests/test_m2.sh tests/test_m3.sh tests/test_m4.sh; do
-    bash "$t"
+         tests/test_m1.sh tests/test_m2.sh tests/test_m3.sh tests/test_m4.sh \
+         tests/test_p3_1.sh tests/test_p3_2.sh tests/test_p3_3.sh tests/test_p3_4.sh tests/test_p3_5.sh; do
+    bash "$t" || exit 1
 done
 ```
