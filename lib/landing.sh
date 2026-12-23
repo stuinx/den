@@ -81,13 +81,16 @@ EOF
     chmod "$mode" "$stage/$unit" && printf '%s|%s/%s|%s\n' "$unit" "$units" "$unit" "$mode" >> "$manifest"
 }
 
+den_landing_ipv6_set() { _den_ipv6_set landing "$@"; }
+den_landing_ipv6_status() { _den_ipv6_status landing "$@"; }
+
 den_landing_render() (
     local stage=$2 manifest=$3 conf=${DEN_LANDING_XRAY_CONF:-$DEN_ETC_DIR/xray-landing.json}
     local units=${DEN_LANDING_UNIT_DIR_SYSTEMD:-${DEN_SERVER_UNIT_DIR_SYSTEMD:-/etc/systemd/system}}
     if [[ ${DEN_INIT:-} == openrc ]]; then units=${DEN_LANDING_UNIT_DIR_OPENRC:-${DEN_SERVER_UNIT_DIR_OPENRC:-/etc/init.d}}; fi
     umask 077
     _den_landing_check "$1" || return 1
-    jq '.landing | {inbounds:[{listen:"0.0.0.0",port:.listenPort,protocol:"vless",
+    jq '.landing | {inbounds:[{listen:(if .ipv6 then "::" else "0.0.0.0" end),port:.listenPort,protocol:"vless",
         settings:{decryption:"none",clients:[.users[]|{id:.uuid}]},
         streamSettings:{network:"xhttp",security:"tls",tlsSettings:{alpn:["h2","http/1.1"],
         certificates:[{certificateFile:.cert.certFile,keyFile:.cert.keyFile}]},xhttpSettings:{path:.path}}}],outbounds:[{protocol:"freedom"}]}' \

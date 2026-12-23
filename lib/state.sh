@@ -40,6 +40,18 @@ den_state_validate() {
         def distinct(f): length == (unique_by(f) | length);
         def ipv4: split(".") | length == 4 and all(.[];
             test("\\A(0|[1-9][0-9]{0,2})\\z") and tonumber <= 255);
+        def ipv6:
+            def groups: if .=="" then [] else split(":") end;
+            text and contains(":") and
+            ((contains(".")|not) or (split(":")[-1] | ipv4)) and (
+                (if contains(".") then sub("[^:]+\\z";"0:0") else . end) |
+                split("::") as $parts |
+                ([$parts[] | groups[]]) as $groups |
+                all($groups[];test("\\A[0-9A-Fa-f]{1,4}\\z")) and
+                (if ($parts|length)==1 then ($groups|length)==8
+                 else ($parts|length)==2 and ($groups|length)<8 end)
+            );
+        def ipv6_option: (has("ipv6")|not) or (.ipv6|type=="boolean");
         def cidr: text and (split("/") | length == 2 and (.[0] | ipv4)
             and (.[1] | test("\\A(0|[1-9][0-9]?)\\z") and tonumber <= 32));
         def dns: text and (split(":") | (.[0] | ipv4) and (length == 1 or
@@ -52,14 +64,14 @@ den_state_validate() {
         def hostname: token and length<=253 and test("[A-Za-z]") and
             (split(".") | all(.[]; test("\\A[A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\\z")));
         def host: text and (ipv4 or hostname);
-        def landing: type=="object" and (.domain|hostname) and
+        def landing: type=="object" and ipv6_option and (.domain|hostname) and
             (.listenPort|port) and (.publicPort|port) and
             (.path|test("[[:cntrl:]]|\\.\\.|//")|not) and
             ((.port=.listenPort)|server) and
             ((has("connectHost")|not) or (.connectHost|host)) and
             ((has("connectPort")|not) or (.connectPort|port));
         def forward: type=="object" and (.name|text and test("\\A[A-Za-z0-9_-]+\\z")) and
-            (.listenPort|port) and (.publicPort|port) and (.targetHost|host) and
+            (.listenPort|port) and (.publicPort|port) and (.targetHost|host or ipv6) and
             (.targetPort|port) and (.proto=="tcp" or .proto=="udp" or .proto=="tcp,udp");
         def feature(k; check): (has(k)|not) or
             (.[k] | type=="object" and (.enabled==false or (.enabled==true and check)));
@@ -86,7 +98,7 @@ den_state_validate() {
         def fwd0: (.domain|hostname) and (.publicHost|host) and (.publicPort|port) and
             (.listenPort!=12345 and .listenPort!=10808) and
             (.path|test("[[:cntrl:]]|\\.\\.|//")|not) and ((.port=.listenPort)|server);
-        def relay: type=="object" and (.engine=="auto" or .engine=="nft" or .engine=="xray") and
+        def relay: type=="object" and ipv6_option and (.engine=="auto" or .engine=="nft" or .engine=="xray") and
             (.forwards|type=="array" and all(.[];forward) and distinct(.name)) and
             feature("rproxyS";rps) and
             ([(.forwards[] | .extPort=.listenPort | sockets),
@@ -94,7 +106,7 @@ den_state_validate() {
         def node: type == "object" and (.tag | text and test("\\A[a-zA-Z0-9_-]+\\z"))
             and (.domain | domain) and (.port | port) and (.uuid | uuid) and (.path | path)
             and ((has("hasDoH")|not) or (.hasDoH|type=="boolean")) and .protocol == "vless" and .transport == "xhttp" and .tls == true and (.sni | token);
-        def client: type == "object" and (.lanInterface | token) and (.lanCidr | cidr)
+        def client: type == "object" and ipv6_option and (.lanInterface | token) and (.lanCidr | cidr)
             and feature("rproxyC";rpc) and feature("fwd0";fwd0)
             and ((has("adblock")|not) or (.adblock|adblock))
             and (.chinaDns | type == "array" and length > 0 and all(.[]; dns))
@@ -104,12 +116,31 @@ den_state_validate() {
                 else any(.nodes[]; .tag == $primary) end);
         length == 1 and (.[0] | type == "object" and .schemaVersion == 1 and feature("ddns";ddns) and
             ((.role=="landing" and (.landing|landing)) or (.role=="relay" and (.relay|relay)) or
-            (.role == "server" and (.server | server)) or (.role == "client" and (.client | client))))
+            (.role == "server" and (.server | server and ipv6_option)) or (.role == "client" and (.client | client))))
     ' < "$file" >/dev/null 2>&1; then
         return 0
     fi
     den_log_error '状态文件不可读或不符合 schema v1'
     return 1
+}
+
+_den_ipv6_set() (
+    local role=$1 state=$2 enabled=$3 out=$4 tmp
+    [[ $enabled == true || $enabled == false ]] &&
+        [[ ! $state -ef $out ]] && "_den_${role}_check" "$state" || return 1
+    umask 077
+    tmp=$(mktemp "${TMPDIR:-/tmp}/den-ipv6.XXXXXXXX") || return 1
+    trap 'rm -f "$tmp"' EXIT
+    jq --arg role "$role" --argjson ipv6 "$enabled" '.[$role].ipv6=$ipv6' "$state" > "$tmp" &&
+        den_atomic_write_file "$out" "$tmp" 0600
+)
+
+_den_ipv6_status() {
+    jq -r --arg role "$1" '.[$role].ipv6 |
+        if .==true then "IPv6: on"
+        elif .==false and $role=="client" then "IPv6: off (strict leak guard)"
+        elif .==false then "IPv6: off"
+        else "IPv6: off (legacy ipv4-only)" end' "$2"
 }
 
 den_state_get_primary_node() {

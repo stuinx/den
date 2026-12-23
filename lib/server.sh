@@ -105,13 +105,16 @@ den_server_share_info() {
     fi
 }
 
+den_server_ipv6_set() { _den_ipv6_set server "$@"; }
+den_server_ipv6_status() { _den_ipv6_status server "$@"; }
+
 den_server_render() (
     local state=$1 stage=$2 manifest=$3 domain port path cert key
     local xconf=${DEN_SERVER_XRAY_CONF:-$DEN_ETC_DIR/xray-server.json}
     local mconf=${DEN_SERVER_MOSDNS_CONF:-$DEN_ETC_DIR/mosdns-server.yaml}
     local sock=${DEN_SERVER_XRAY_SOCK:-/run/den/xray-xhttp.sock} www=${DEN_SERVER_WWW_DIR:-/var/www/den}
     local dns=${DEN_SERVER_UPSTREAM_DNS:-1.1.1.1} mp=${DEN_SERVER_MOSDNS_PORT:-1053}
-    local name bin args unit units mode value setup
+    local name bin args unit units mode value setup listen6=''
     umask 077
     _den_server_check "$state" || return 1
     IFS='|' read -r domain port path cert key <<< "$(jq -r '.server | [.domain,.port,.path,.cert.certFile,.cert.keyFile]|join("|")' "$state")" || return 1
@@ -140,6 +143,9 @@ plugins:
         - path: "/dq"
           exec: upstream
 EOF
+    if jq -e '.server.ipv6==true' "$state" >/dev/null; then
+        listen6=$'    listen [::]:'"$port"$' ssl;\n'
+    fi
     cat > "$stage/nginx.conf" <<EOF || return 1
 upstream den_doh {
     server 127.0.0.1:$mp;
@@ -148,7 +154,7 @@ upstream den_doh {
 
 server {
     listen $port ssl;
-    http2 on;
+${listen6}    http2 on;
     server_name $domain;
     ssl_certificate $cert;
     ssl_certificate_key $key;

@@ -32,6 +32,7 @@ usage() {
   den user list | add id [uuid] | del id | show [id] [--qr]
   den node list | import tag uri [--primary] [--no-doh] [--sni domain] | add tag domain[:port] uuid path [sni] [--primary] [--no-doh] [--sni domain]
   den node use tag | del tag [new_primary_tag] | ping tag
+  den ipv6 enable | disable | status
   den adblock enable | disable | status | list (client)
   den adblock allow | unallow | block | unblock <domain> (client)
   den ddns enable --domain <domain> [--cf-token <token>] [--ipv4|--no-ipv4] [--ipv6|--no-ipv6] [--proxied] [--interval <min>]
@@ -92,7 +93,15 @@ den_server_activate() {
 }
 
 den_client_activate() {
-    den_activate "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}" den-xray den-mosdns den-tproxy
+    local was_ipv6=false ipv6=false
+    if jq -e '.client.ipv6==true' "$DEN_TXN_BACKUP_DIR/state" >/dev/null 2>&1; then was_ipv6=true; fi
+    if jq -e '.client.ipv6==true' "$candidate" >/dev/null; then ipv6=true; fi
+    # 服务重启时会使用已替换的脚本，旧脚本的 IPv6 stop 不一定能执行。
+    if [[ $was_ipv6 == false && $ipv6 == true ]]; then
+        : > "$DEN_TXN_DIR/client-ipv6-activated" || return 1
+    fi
+    den_activate "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}" den-xray den-mosdns den-tproxy || return 1
+    if [[ $was_ipv6 == true && $ipv6 == false ]]; then den_client_ipv6_route_clear; fi
 }
 
 den_landing_activate() {
@@ -198,7 +207,10 @@ den_restore_services() {
 _den_landing_rollback_hook() { den_restore_services den-xray; }
 _den_relay_rollback_hook() { den_restore_services $(den_role_services); }
 _den_server_rollback_hook() { den_restore_services den-xray den-mosdns nginx; }
-_den_client_rollback_hook() { den_restore_services den-xray den-mosdns den-tproxy; }
+_den_client_rollback_hook() {
+    if [[ -f $DEN_TXN_DIR/client-ipv6-activated ]]; then den_client_ipv6_route_clear; fi
+    den_restore_services den-xray den-mosdns den-tproxy
+}
 
 den_render_checked() {
     if [[ -f $work/base ]]; then
@@ -367,6 +379,7 @@ den_cmd_status() {
             fi
             if jq -e '.needXray or .effectiveEngine=="xray"' "$runtime" >/dev/null; then services+=" den-xray"; fi ;;
     esac
+    if jq -e '.[.role] | has("ipv6")' "$state" >/dev/null; then "den_${role}_ipv6_status" "$state" || return 1; fi
     for service in $services; do
         if den_svc_is_active "$service" >/dev/null 2>&1; then active=active; else active=inactive; fi
         printf '%s: %s\n' "$service" "$active"
@@ -785,7 +798,7 @@ den_main() {
         uninstall) den_cmd_uninstall "$@"; return ;;
         rproxy|fwd0) den_home_command "$cmd" "$@"; return ;;
         ddns) den_ddns_command "$@"; return ;;
-        user|node|rules|forward|cert|adblock) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
+        user|node|rules|forward|cert|adblock|ipv6) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
         help|-h|--help|version|-v|--version|platform|menu|status|apply)
             [[ $# == 0 ]] || usage_error '多余参数'; sub='' ;;
         *) usage_error '未知命令' ;;
@@ -832,7 +845,7 @@ den_main() {
         node:list:0|node:import:2|node:add:[45]|node:use:1|node:del:[12]|node:ping:1) den_load_state client || return 1 ;;
         adblock:enable:0|adblock:disable:0|adblock:status:0|adblock:list:0|adblock:allow:1|adblock:unallow:1|adblock:block:1|adblock:unblock:1)
             den_load_state client || return 1 ;;
-        status::0|apply::0|rules:update:0) den_load_state || return 1 ;;
+        ipv6:enable:0|ipv6:disable:0|ipv6:status:0|status::0|apply::0|rules:update:0) den_load_state || return 1 ;;
         *) usage_error '未知命令或参数错误' ;;
     esac
     case $cmd:$sub in
@@ -841,6 +854,7 @@ den_main() {
         user:show) if [[ $qr == 1 ]]; then set -- "$@" --qr; fi; "den_${role}_share_info" "$state" "$@" ;;
         node:list) den_client_node_list "$state" | den_redact ;;
         node:ping) den_client_node_ping "$state" "$1" ;;
+        ipv6:status) "den_${role}_ipv6_status" "$state" ;;
         adblock:list|adblock:status) "den_client_adblock_$sub" "$state" ;;
         *) den_check_platform || return 1
             case $cmd:$sub in
@@ -866,6 +880,8 @@ den_main() {
                 node:add) den_cmd_node_add "$1" "$2" "$3" "$4" "${5:-}" "$primary" ;;
                 node:use) den_cmd_node_use "$@" ;;
                 node:del) den_cmd_node_del "$@" ;;
+                ipv6:enable) den_change "den_${role}_ipv6_set" true ;;
+                ipv6:disable) den_change "den_${role}_ipv6_set" false ;;
                 adblock:*) den_change "den_client_adblock_$sub" "$@" ;;
             esac ;;
     esac

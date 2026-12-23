@@ -172,6 +172,15 @@ den_client_node_ping() {
 
 den_client_adblock_enable() { _den_client_edit "$1" "$2" '.client.adblock.enabled=true'; }
 den_client_adblock_disable() { _den_client_edit "$1" "$2" '.client.adblock.enabled=false'; }
+den_client_ipv6_set() { _den_ipv6_set client "$@"; }
+den_client_ipv6_status() { _den_ipv6_status client "$@"; }
+
+den_client_ipv6_route_clear() {
+    local ip=${DEN_IP_BIN:-ip} fw=${DEN_CLIENT_FWMARK:-0x1} table=${DEN_CLIENT_ROUTE_TABLE:-100} existing
+    existing=$("$ip" -6 rule show fwmark "$fw" lookup "$table" 2>/dev/null || true)
+    [[ -z $existing ]] || "$ip" -6 rule del fwmark "$fw" lookup "$table" 2>/dev/null || true
+    "$ip" -6 route del local ::/0 dev lo table "$table" 2>/dev/null || true
+}
 
 _den_client_adblock_modify() {
     local state=$1 domain=$2 out=$3 list=$4 operation=$5 other=allow
@@ -218,7 +227,7 @@ den_client_resolve_dns_mode() {
 }
 
 den_client_render() (
-    local state=$1 stage=$2 manifest=$3 iface cidr primary doh='' value
+    local state=$1 stage=$2 manifest=$3 iface cidr primary doh='' value ipv6
     local xc=${DEN_CLIENT_XRAY_CONF:-$DEN_ETC_DIR/xray-client.json} mc=${DEN_CLIENT_MOSDNS_CONF:-$DEN_ETC_DIR/mosdns-client.yaml}
     local nc=${DEN_CLIENT_NFT_CONF:-$DEN_ETC_DIR/nft-tproxy.conf} route=${DEN_CLIENT_TPROXY_SCRIPT:-$DEN_ETC_DIR/tproxy-route.sh}
     local sys=${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf} rules=${DEN_RULES_DIR:-$DEN_ETC_DIR/rules}
@@ -230,6 +239,7 @@ den_client_render() (
     local block_file=${DEN_CLIENT_ADBLOCK_BLOCK_FILE:-$DEN_ETC_DIR/adblock-block.txt}
     umask 077
     _den_client_check "$state" || return 1
+    ipv6=$(jq -r '.client.ipv6' "$state") || return 1
     case ${DEN_INIT:-} in
         systemd) units=${DEN_CLIENT_UNIT_DIR_SYSTEMD:-/etc/systemd/system}; suffix=.service; mode=0644 ;;
         openrc) units=${DEN_CLIENT_UNIT_DIR_OPENRC:-/etc/init.d}; suffix=''; mode=0755 ;;
@@ -303,7 +313,7 @@ den_client_render() (
         (if $nc==0 then {outboundTag:"block"}
          elif $nc==1 then {outboundTag:$ordered[0].tag}
          else {balancerTag:$bal} end) as $route_target |
-        ({inbounds:[{listen:"0.0.0.0",port:$port,protocol:"dokodemo-door",
+        ({inbounds:[{listen:(if .ipv6 then "::" else "0.0.0.0" end),port:$port,protocol:"dokodemo-door",
            settings:{network:"tcp,udp",followRedirect:true},
            sniffing:{enabled:true,destOverride:["http","tls","quic"],routeOnly:true},
            streamSettings:{sockopt:{tproxy:"tproxy"}}}],
@@ -419,6 +429,12 @@ EOF
         exec: accept
 EOF
     fi
+    if [[ $ipv6 == false ]]; then
+        cat >> "$stage/mosdns-client.yaml" <<'EOF' || return 1
+      - matches: qtype 28
+        exec: reject 0
+EOF
+    fi
     cat >> "$stage/mosdns-client.yaml" <<'EOF' || return 1
       - exec: $dns_cache
       - matches: has_resp
@@ -446,6 +462,7 @@ EOF
       listen: "$listen"
 EOF
     done
+    local reserved6='{ ::1/128, fc00::/7, fe80::/10, ff00::/8 }'
     cat > "$stage/nft-tproxy.conf" <<EOF || return 1
 table inet den_tproxy {}
 flush table inet den_tproxy
@@ -453,6 +470,11 @@ table inet den_tproxy {
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
         iifname != "$iface" return
+EOF
+    if [[ $ipv6 == true ]]; then
+        printf '%s\n' '        meta nfproto ipv6 meta l4proto { tcp, udp } goto prerouting_ipv6' >> "$stage/nft-tproxy.conf" || return 1
+    fi
+    cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
         meta nfproto != ipv4 return
         ip saddr != $cidr return
         meta l4proto != { tcp, udp } return
@@ -462,8 +484,32 @@ table inet den_tproxy {
         ip daddr $cidr return
         meta l4proto { tcp, udp } meta mark set $fw tproxy ip to :$port accept
     }
+EOF
+    if [[ $ipv6 == true ]]; then
+        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
+    chain prerouting_ipv6 {
+        fib daddr type local th dport 53 return
+        fib daddr type { local, broadcast, multicast } return
+        ip6 daddr $reserved6 return
+        meta l4proto { tcp, udp } meta mark set $fw tproxy ip6 to [::1]:$port accept
+    }
+EOF
+    elif [[ $ipv6 == false ]]; then
+        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
+    chain forward {
+        type filter hook forward priority filter; policy accept;
+        meta nfproto ipv6 ip6 daddr != $reserved6 counter reject
+    }
+EOF
+    fi
+    cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
     chain output {
         type route hook output priority mangle; policy accept;
+EOF
+    if [[ $ipv6 == false ]]; then
+        printf '        meta nfproto ipv6 ip6 daddr != %s counter reject\n' "$reserved6" >> "$stage/nft-tproxy.conf" || return 1
+    fi
+    cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
         meta mark $mark return
     }
 }
@@ -476,9 +522,27 @@ case "\$1" in
         $ip route replace local 0.0.0.0/0 dev lo table $table
         existing=\$($ip rule show fwmark $fw lookup $table)
         [ -n "\$existing" ] || $ip rule add fwmark $fw lookup $table
+EOF
+    if [[ $ipv6 == true ]]; then
+        cat >> "$stage/tproxy-route.sh" <<EOF || return 1
+        $ip -6 route replace local ::/0 dev lo table $table || { "\$0" stop; exit 1; }
+        existing6=\$($ip -6 rule show fwmark $fw lookup $table) || { "\$0" stop; exit 1; }
+        [ -n "\$existing6" ] || $ip -6 rule add fwmark $fw lookup $table || { "\$0" stop; exit 1; }
+EOF
+    fi
+    cat >> "$stage/tproxy-route.sh" <<EOF || return 1
         $nft -f $nc || { "\$0" stop; exit 1; }
         ;;
     stop)
+EOF
+    if [[ $ipv6 == true ]]; then
+        cat >> "$stage/tproxy-route.sh" <<EOF || return 1
+        existing6=\$($ip -6 rule show fwmark $fw lookup $table 2>/dev/null || true)
+        [ -z "\$existing6" ] || $ip -6 rule del fwmark $fw lookup $table 2>/dev/null || true
+        $ip -6 route del local ::/0 dev lo table $table 2>/dev/null || true
+EOF
+    fi
+    cat >> "$stage/tproxy-route.sh" <<EOF || return 1
         if $nft list table inet den_tproxy >/dev/null 2>&1; then
             $nft delete table inet den_tproxy
         fi
@@ -511,6 +575,9 @@ net.ipv4.tcp_mtu_probing=1
 net.ipv4.tcp_sack=1
 net.ipv4.tcp_window_scaling=1
 EOF
+    if [[ $ipv6 == true ]]; then
+        printf 'net.ipv6.conf.all.forwarding=1\nnet.ipv6.conf.%s.forwarding=1\n' "$iface" >> "$stage/99-den-client.conf" || return 1
+    fi
     chmod 0600 "$stage/xray-client.json" "$stage/mosdns-client.yaml" &&
         chmod 0644 "$stage/nft-tproxy.conf" "$stage/99-den-client.conf" &&
         chmod 0755 "$stage/tproxy-route.sh" || return 1

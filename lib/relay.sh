@@ -4,6 +4,9 @@ _den_relay_check() {
     den_state_validate "$1" && jq -e '.role=="relay"' "$1" >/dev/null
 }
 
+den_relay_ipv6_set() { _den_ipv6_set relay "$@"; }
+den_relay_ipv6_status() { _den_ipv6_status relay "$@"; }
+
 den_relay_build_state() {
     case ${1:-auto} in auto|nft|xray) ;; *) return 1 ;; esac
     jq -n --arg engine "${1:-auto}" '{schemaVersion:1,role:"relay",relay:{$engine,forwards:[]}}'
@@ -108,7 +111,7 @@ _den_relay_cache() {
     local state=$1 old=$2 name host ips ip
     jq -r '.relay.forwards[]|[.name,.targetHost]|@tsv' "$state" |
     while IFS=$'\t' read -r name host; do
-        if den_relay_is_ipv4 "$host"; then continue; fi
+        if [[ $host == *:* ]] || den_relay_is_ipv4 "$host"; then continue; fi
         if ! ips=$(den_relay_resolve_ipv4 "$host" | paste -sd, -); then
             ips=''
             if [[ -f $old ]]; then
@@ -126,12 +129,20 @@ _den_relay_nft_rules() {
     jq -r --rawfile cache "$2" '
         ($cache|split("\n")|map(select(length>0)|split("\t")|{key:.[0],value:(.[2]|split(",")[0])})|from_entries) as $ips |
         [.relay.forwards[] | . as $f | .proto|split(",")[] |
-        {p:.,lp:$f.listenPort,ip:($ips[$f.name]//$f.targetHost),tp:$f.targetPort}] as $rules |
+        {p:.,lp:$f.listenPort,ip:(if $f.targetHost|contains(":") then $f.targetHost
+                                 else $ips[$f.name]//$f.targetHost end),tp:$f.targetPort}] as $rules |
+        def prerouting:
+            if .ip|contains(":") then "  meta nfproto ipv6 \(.p) dport \(.lp) dnat ip6 to [\(.ip)]:\(.tp)"
+            else "  meta nfproto ipv4 \(.p) dport \(.lp) dnat ip to \(.ip):\(.tp)" end;
+        def postrouting:
+            (if .ip|contains(":") then "meta nfproto ipv6 ct status dnat ip6"
+             else "meta nfproto ipv4 ct status dnat ip" end) as $prefix |
+            "  \($prefix) daddr \(.ip) \(.p) dport \(.tp) masquerade";
         "table inet den_relay {}","flush table inet den_relay","table inet den_relay {",
         " chain prerouting {","  type nat hook prerouting priority dstnat; policy accept;",
-        ($rules[]|"  meta nfproto ipv4 \(.p) dport \(.lp) dnat ip to \(.ip):\(.tp)"),
+        ($rules[]|prerouting),
         " }"," chain postrouting {","  type nat hook postrouting priority srcnat; policy accept;",
-        ($rules|unique_by([.ip,.p,.tp])[]|"  meta nfproto ipv4 ct status dnat ip daddr \(.ip) \(.p) dport \(.tp) masquerade"),
+        ($rules|unique_by([.ip,.p,.tp])[]|postrouting),
         " }","}"' "$1"
 }
 
@@ -205,7 +216,8 @@ den_relay_render() (
         (.rproxyS.enabled==true) as $on |
         {rproxyS:$on,needXray:($effectiveEngine=="xray" or $on),
          needNft:($effectiveEngine=="nft" and (.forwards!=[] or ($on|not))),
-         configuredEngine:.engine,$effectiveEngine,$reason,hasDomains:any(.forwards[];.targetHost|test("[a-zA-Z]"))}' \
+         configuredEngine:.engine,$effectiveEngine,$reason,
+         hasDomains:any(.forwards[];.targetHost|test("[a-zA-Z]") and (contains(":")|not))}' \
         "$state" > "$stage/relay-runtime.json" || return 1
     domains=$(jq -r .hasDomains "$stage/relay-runtime.json") || return 1
     den_render_bbr > "$stage/99-den-relay.conf" && chmod 0644 "$stage/99-den-relay.conf" || return 1
@@ -215,18 +227,18 @@ relay-runtime.json|$runtime|0600
 EOF
     if jq -e .needXray "$stage/relay-runtime.json" >/dev/null; then
         jq --arg engine "$engine" '
-            .relay | .rproxyS as $r |
-            {inbounds:[.forwards[]|select($engine=="xray")|{tag:("fwd-"+.name),listen:"0.0.0.0",port:.listenPort,
+            .relay | .rproxyS as $r | (if .ipv6 then "::" else "0.0.0.0" end) as $listen |
+            {inbounds:[.forwards[]|select($engine=="xray")|{tag:("fwd-"+.name),listen:$listen,port:.listenPort,
              protocol:"dokodemo-door",settings:{address:.targetHost,port:.targetPort,network:.proto}}],
              outbounds:[{protocol:"freedom"}]} |
             if $r.enabled then
-              .inbounds += [{tag:"rps-tunnel",listen:"0.0.0.0",port:$r.listenPort,protocol:"vless",
+              .inbounds += [{tag:"rps-tunnel",listen:$listen,port:$r.listenPort,protocol:"vless",
                 settings:{decryption:"none",clients:[{id:$r.uuid,reverse:{tag:"portal"}}]},
                 streamSettings:({network:"tcp",security:$r.security,
                   sockopt:{tcpNoDelay:true,tcpKeepAliveInterval:15,tcpKeepAliveIdle:60}} +
                   (if $r.security=="tls" then {tlsSettings:{minVersion:"1.2",certificates:[
                     {certificateFile:$r.cert.certFile,keyFile:$r.cert.keyFile}]}} else {} end))}] |
-              .inbounds += [$r.mappings[] | {tag:("rps-map-"+.name),listen:"0.0.0.0",port:.extPort,
+              .inbounds += [$r.mappings[] | {tag:("rps-map-"+.name),listen:$listen,port:.extPort,
                 protocol:"dokodemo-door",settings:{address:"127.0.0.1",port:.extPort,network:.proto}}] |
               if $r.mappings!=[] then .routing.rules=[{type:"field",
                 inboundTag:[$r.mappings[]|"rps-map-"+.name],outboundTag:"portal"}] else . end
@@ -244,13 +256,18 @@ EOF
     fi
     _den_relay_nft_rules "$state" "$stage/relay-dns-cache.tsv" > "$stage/nft-relay.conf" || return 1
     echo 'net.ipv4.ip_forward=1' >> "$stage/99-den-relay.conf" || return 1
+    local forward6=''
+    if jq -e '.relay | .ipv6==true or any(.forwards[];.targetHost|contains(":"))' "$state" >/dev/null; then
+        echo 'net.ipv6.conf.all.forwarding=1' >> "$stage/99-den-relay.conf" || return 1
+        forward6=$'        (echo 1 > /proc/sys/net/ipv6/conf/all/forwarding) 2>/dev/null || echo "[WARN] 无法启用 IPv6 forwarding" >&2\n'
+    fi
     cat > "$stage/relay-nft.sh" <<EOF || return 1
 #!/bin/sh
 set -eu
 case "\$1" in
     start)
         echo 1 > /proc/sys/net/ipv4/ip_forward || exit 1
-        $nft -f "$conf"
+${forward6}        $nft -f "$conf"
         ;;
     stop) if $nft list table inet den_relay >/dev/null 2>&1; then $nft delete table inet den_relay; fi ;;
     *) exit 2 ;;
@@ -272,7 +289,7 @@ den_relay_validate() {
         select(.rproxyS==($state[0].relay.rproxyS.enabled==true) and
         .needNft==(.effectiveEngine=="nft" and ($state[0].relay.forwards!=[] or (.rproxyS|not))) and
         .needXray==(.effectiveEngine=="xray" or .rproxyS) and .configuredEngine==$state[0].relay.engine and
-        .hasDomains==any($state[0].relay.forwards[];.targetHost|test("[a-zA-Z]")) and
+        .hasDomains==any($state[0].relay.forwards[];.targetHost|test("[a-zA-Z]") and (contains(":")|not)) and
         (.reason|type=="string") and (.configuredEngine=="auto" or .configuredEngine==.effectiveEngine)) |
         .effectiveEngine' "$stage/relay-runtime.json") || return 1
     [[ $engine == nft || $engine == xray ]] || return 1
@@ -293,7 +310,7 @@ den_relay_forward_refresh() (
     umask 077
     _den_relay_check "$state" || return 1
     jq -e '.effectiveEngine=="nft" and .hasDomains==true' "$runtime" >/dev/null || return 0
-    jq -e 'any(.relay.forwards[];.targetHost|test("[a-zA-Z]"))' "$state" >/dev/null || return 0
+    jq -e 'any(.relay.forwards[];.targetHost|test("[a-zA-Z]") and (contains(":")|not))' "$state" >/dev/null || return 0
     tmp=$(mktemp -d "${TMPDIR:-/tmp}/den-refresh.XXXXXXXX") || return 1
     trap 'if [[ $locked == 1 ]]; then den_txn_unlock; fi; if [[ $failed == 0 ]]; then rm -rf "$tmp"; fi' EXIT
     refresh_cache=$tmp/new
