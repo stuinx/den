@@ -47,11 +47,30 @@ check grep -Fq -- '--issue --dns dns_cf -d *.srv.example.com -d *.example.com -d
 check grep -Fq -- '--install-cert -d *.srv.example.com ' "$tmp/acme-calls"
 check grep -Fq 'den_server_cert_renew_hook' "$tmp/acme-calls"
 
-# 2. 3-node client observatory + socks-dns balancerTag + status line
+# 2. client cert issue + FWD0 auto-reuse + menu 14 + 3-node client observatory + socks-dns balancerTag + status line
 export DEN_ETC_DIR=$tmp/client DEN_CERT_DIR=$tmp/client/ssl
 export DEN_CLIENT_XRAY_CONF=$tmp/client/xray.json DEN_CLIENT_MOSDNS_CONF=$tmp/client/mos.yaml
 export DEN_CLIENT_NFT_CONF=$tmp/client/nft.conf DEN_CLIENT_TPROXY_SCRIPT=$tmp/client/route.sh
 check run 0 install --role client --lan-iface eth0 --lan-cidr 10.0.0.0/24 --skip-assets
+: > "$tmp/acme-calls"
+check run 0 cert issue --domain home.example.com --cf-token fixture-tok
+check grep -Fq -- '--issue --dns dns_cf -d *.home.example.com -d *.example.com -d example.com' "$tmp/acme-calls"
+check grep -Fq 'den_client_cert_renew_hook' "$tmp/acme-calls"
+check test -s "$DEN_CERT_DIR/fullchain.pem"
+check run 0 fwd0 enable --domain home.example.com --public-host 10.0.0.2 --public-port 21443
+check jq -e --arg c "$DEN_CERT_DIR/fullchain.pem" --arg k "$DEN_CERT_DIR/privkey.pem" \
+    '.client.fwd0.cert.certFile==$c and .client.fwd0.cert.keyFile==$k' "$DEN_ETC_DIR/state.json" >/dev/null
+: > "$tmp/acme-calls"
+check run 0 menu <<<$'14\nhome2.example.com\nfixture-tok\n0\n'
+check grep -Fq -- '--issue --dns dns_cf -d *.home2.example.com -d *.example.com -d example.com' "$tmp/acme-calls"
+# relay rejects cert issue (must import cert)
+export DEN_ETC_DIR=$tmp/relay-no-cf DEN_CERT_DIR=$tmp/relay-no-cf/ssl
+export DEN_RELAY_XRAY_CONF=$tmp/relay-no-cf/xray.json DEN_RELAY_NFT_CONF=$tmp/relay-no-cf/nft.conf
+export DEN_RELAY_NFT_SCRIPT=$tmp/relay-no-cf/relay-nft.sh DEN_RELAY_RUNTIME_FILE=$tmp/relay-no-cf/runtime.json
+export DEN_RELAY_DNS_CACHE=$tmp/relay-no-cf/dns.tsv
+check run 0 install --role relay --engine auto --skip-assets
+check run 1 cert issue --domain r.example.com --cf-token fixture-tok
+export DEN_ETC_DIR=$tmp/client DEN_CERT_DIR=$tmp/client/ssl
 check run 0 node add n1 n1.example.com:443 "$uuid" /n1 --no-doh --primary
 check run 0 node add n2 n2.example.com:443 "$uuid2" /n2 --no-doh
 check run 0 node add n3 n3.example.com:443 "$uuid3" /n3 --no-doh

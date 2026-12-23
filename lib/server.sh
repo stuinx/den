@@ -325,6 +325,7 @@ den_ensure_acme() {
 }
 
 den_server_cert_issue() { _den_cert_issue server "$@"; }
+den_client_cert_issue() { _den_cert_issue client "$@"; }
 
 _den_cert_issue() (
     local kind=$1
@@ -376,6 +377,7 @@ _den_cert_issue() (
 
 den_server_cert_renew_hook() { _den_cert_replace server 1 "$@"; }
 den_server_cert_import() { _den_cert_replace server 0 "$@"; }
+den_client_cert_renew_hook() { _den_cert_replace client 1 "$@"; }
 
 _den_cert_pair_check() (
     local ssl=${DEN_OPENSSL_BIN:-openssl} pub1 pub2

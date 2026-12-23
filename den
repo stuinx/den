@@ -19,6 +19,7 @@ usage() {
   den install --role landing (--endpoint domain[:port] | --domain domain [--listen-port port]) [--public-port port] [--connect-host host] [--connect-port port] (--cert file --key file | --cf-token token) [--user id] [--uuid uuid] [--path path] [--skip-assets]
   den install --role relay [--engine auto|nft|xray] [--skip-assets]
   den cert import --cert file --key file
+  den cert issue --domain domain --cf-token token (client)
   den rproxy enable (--endpoint domain[:port] | --listen-port port) [--public-port port] [--uuid uuid] [--security tls|none] [--cert file --key file]
   den rproxy enable --server host[:port] --uuid uuid [--security tls|none] [--sni domain]
   den rproxy add name ext_port [target_host target_port] [--proto tcp|udp|tcp,udp] [--tag tag]
@@ -208,7 +209,13 @@ den_render_checked() {
             _den_cert_replace "$role" 0 "$cert" "$key" "$2/$prefix-fullchain.pem" "$2/$prefix-privkey.pem" || return 1
             den_home_cert_manifest "$1" "$prefix" >> "$3" || return 1
         elif [[ $prefix == fwd0 || $security == tls ]]; then
-            _den_cert_pair_check "$dir/$prefix-fullchain.pem" "$dir/$prefix-privkey.pem" || return 1
+            local chk_cert=$dir/$prefix-fullchain.pem chk_key=$dir/$prefix-privkey.pem
+            if [[ $prefix == fwd0 ]]; then
+                chk_cert=$(jq -r '.client.fwd0.cert.certFile // ""' "$1") || return 1
+                chk_key=$(jq -r '.client.fwd0.cert.keyFile // ""' "$1") || return 1
+                [[ -n $chk_cert && -n $chk_key ]] || return 1
+            fi
+            _den_cert_pair_check "$chk_cert" "$chk_key" || return 1
         fi
     fi
     if [[ $role == landing && $action == install && -n $cert ]]; then
@@ -627,7 +634,11 @@ den_home_command() {
             set -- "$endpoint" "$uuid" "$security" "$sni" ;;
         client:fwd0:enable:0)
             [[ -n $domain && -n $host && -n $public ]] || usage_error '需要域名、公网地址和端口'
-            set -- "$domain" "$host" "$public" "$listen" "$path" "$user" "$uuid" ;;
+            if [[ -z $cert && ! -f $dir/fwd0-fullchain.pem && -f $dir/fullchain.pem && -f $dir/privkey.pem ]]; then
+                set -- "$domain" "$host" "$public" "$listen" "$path" "$user" "$uuid" "$dir/fullchain.pem" "$dir/privkey.pem"
+            else
+                set -- "$domain" "$host" "$public" "$listen" "$path" "$user" "$uuid"
+            fi ;;
         *) usage_error '未知操作或参数错误' ;;
     esac
     [[ ( -z $cert && -z $key ) || ( -n $cert && -n $key ) ]] || usage_error '证书与私钥须成对提供'
@@ -635,7 +646,7 @@ den_home_command() {
 }
 
 den_main() {
-    local doh=true sni='' proto='' public='' cert='' key='' opts='|' pos=() n=0
+    local doh=true sni='' proto='' public='' cert='' key='' domain='' token='' opts='|' pos=() n=0
     local cmd=${1:-} sub=${2:-} role state primary=0 qr=0 arg
     if [[ $# == 0 ]]; then
         if [[ -t 0 || ${DEN_FORCE_INTERACTIVE:-0} == 1 ]] && den_load_state 2>/dev/null; then den_cmd_menu; else usage; fi
@@ -658,7 +669,7 @@ den_main() {
         platform:) den_check_platform || return 1
             printf '%s\n' "DEN_OS=$DEN_OS" "DEN_OS_VERSION=$DEN_OS_VERSION" "DEN_ARCH=$DEN_ARCH" "DEN_INIT=$DEN_INIT" "DEN_PKG_MGR=$DEN_PKG_MGR"; return ;;
         menu:) den_cmd_menu; return ;;
-        node:add|node:import|forward:add|cert:import)
+        node:add|node:import|forward:add|cert:import|cert:issue)
             while (( $# )); do
                 if [[ $1 == --* ]]; then
                     [[ $opts != *"|$1|"* ]] || usage_error '重复选项'
@@ -666,11 +677,12 @@ den_main() {
                     case $cmd:$1 in
                         node:--primary) primary=1 ;;
                         node:--no-doh) doh=false ;;
-                        node:--sni|forward:--proto|forward:--public-port|cert:--cert|cert:--key)
+                        node:--sni|forward:--proto|forward:--public-port|cert:--cert|cert:--key|cert:--domain|cert:--cf-token)
                             [[ -n ${2:-} && $2 != --* ]] || usage_error '缺少选项值'
                             case $1 in
                                 --sni) sni=$2 ;; --proto) proto=$2 ;; --public-port) public=$2 ;;
                                 --cert) cert=$2 ;; --key) key=$2 ;;
+                                --domain) domain=$2 ;; --cf-token) token=$2 ;;
                             esac
                             shift ;;
                         *) usage_error '非法选项' ;;
@@ -687,6 +699,7 @@ den_main() {
             den_load_state || return 1
             [[ $role == server || $role == landing ]] || return 1 ;;
         cert:import:0) den_load_state || return 1 ;;
+        cert:issue:0) den_load_state client || return 1 ;;
         forward:list:0|forward:add:4|forward:del:1|forward:refresh:0) den_load_state relay || return 1 ;;
         node:list:0|node:import:2|node:add:[45]|node:use:1|node:del:[12]|node:ping:1) den_load_state client || return 1 ;;
         status::0|apply::0|rules:update:0) den_load_state || return 1 ;;
@@ -703,6 +716,13 @@ den_main() {
                 cert:import)
                     [[ -n $cert && -n $key ]] || usage_error '需要证书及私钥'
                     den_import_cert "$cert" "$key" 2>&1 | den_redact >&2 ;;
+                cert:issue)
+                    [[ -n $domain && -n $token ]] || usage_error '需要 --domain 和 --cf-token'
+                    local cdir=${DEN_CERT_DIR:-$DEN_ETC_DIR/ssl}
+                    (den_server_save_cf_token "$token" &&
+                        den_client_cert_issue "$domain" "${DEN_CF_TOKEN_FILE:-$DEN_ETC_DIR/cf-token.env}" \
+                            "$cdir/fullchain.pem" "$cdir/privkey.pem") 2>&1 | den_redact >&2 || return 1
+                    printf '已签发证书：%s/fullchain.pem 与 %s/privkey.pem\n提示：FWD0 留空证书路径将自动复用；RproxyS 请复制后用 --cert/--key 或 den cert import 导入。\n' "$cdir" "$cdir" ;;
                 forward:add) den_change den_relay_forward_add "$@" "$proto" "$public" ;;
                 forward:del) den_change den_relay_forward_del "$1" ;;
                 forward:refresh) den_relay_forward_refresh "$state" 2>&1 | den_redact >&2 ;;

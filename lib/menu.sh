@@ -191,7 +191,7 @@ den_menu_client_fwd0() {
                     den_menu_read public_port pp && den_menu_read 'listen_port（留空 18443）' lp &&
                     den_menu_read 'path（留空自动生成）' path && den_menu_read 'user_id（留空 main）' id &&
                     den_menu_read 'uuid（留空自动生成）' uuid secret &&
-                    den_menu_read '证书路径（留空沿用已有）' cert || return 0
+                    den_menu_read '证书路径（留空自动用本机已申请/已有证书）' cert || return 0
                 args=(fwd0 enable --domain "$domain" --public-host "$ph" --public-port "$pp")
                 if [[ -n $lp ]]; then args+=(--listen-port "$lp"); fi
                 if [[ -n $path ]]; then args+=(--path "$path"); fi
@@ -217,13 +217,14 @@ den_menu_client_fwd0() {
 }
 
 den_menu_client() {
-    local choice mode tag uri endpoint uuid path sni answer replacement
+    local choice mode tag uri endpoint uuid path sni answer replacement domain token
     while :; do
         printf '%s\n' '1) 查看状态  2) 列出节点  3) 导入 vless:// 链接新增节点' \
             '4) 逐项手填新增节点  5) 手动切换主节点  6) 单节点测延迟' \
             '7) 删除节点  8) 更新分流规则  9) 应用当前配置' \
             '10) 新增落地节点（无 DoH）  11) 内网穿透客户端 (RproxyC)' \
-            '12) 回家代理 (FWD0)  13) 导入/更换 FWD0 证书  0) 退出' >&2
+            '12) 回家代理 (FWD0)  13) 导入/更换 FWD0 证书' \
+            '14) 申请 SSL 证书 (Cloudflare DNS-01)  0) 退出' >&2
         den_menu_read 请选择 choice || return 0
         case $choice in
             0) return 0 ;;
@@ -273,6 +274,10 @@ den_menu_client() {
             11) den_menu_client_rproxy ;;
             12) den_menu_client_fwd0 ;;
             13) den_menu_cert_import ;;
+            14)
+                den_menu_read '域名（如 home.example.com）' domain &&
+                    den_menu_read 'Cloudflare API Token（输入隐藏）' token secret || return 0
+                den_menu_run cert issue --domain "$domain" --cf-token "$token" ;;
             *) den_log_error '非法选项' ;;
         esac
     done
