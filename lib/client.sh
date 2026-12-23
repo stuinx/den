@@ -235,6 +235,7 @@ den_client_render() (
     local mark=${DEN_CLIENT_XRAY_MARK:-255} listen=${DEN_CLIENT_MOSDNS_LISTEN:-} lan_ip=''
     local nft=${DEN_NFT_BIN:-nft} ip=${DEN_IP_BIN:-ip} xray=${DEN_XRAY_BIN:-xray} mos=${DEN_MOSDNS_BIN:-mosdns}
     local units suffix mode name unit bin args server
+    local wireguard=false wg_if wg_net wg_info
     local adblock=false allow_file=${DEN_CLIENT_ADBLOCK_ALLOW_FILE:-$DEN_ETC_DIR/adblock-allow.txt}
     local block_file=${DEN_CLIENT_ADBLOCK_BLOCK_FILE:-$DEN_ETC_DIR/adblock-block.txt}
     umask 077
@@ -270,6 +271,16 @@ den_client_render() (
     done
     iface=$(jq -r .client.lanInterface "$state") || return 1
     cidr=$(jq -r .client.lanCidr "$state") || return 1
+    if jq -e '.client.wireguard.enabled==true' "$state" >/dev/null; then
+        wireguard=true
+        wg_if=$(jq -er '.client.wireguard.interface' "$state") || return 1
+        wg_info=$(jq -er '.client.wireguard.subnetCidr' "$state") &&
+            wg_info=$(den_wg_subnet_info "$wg_info") || return 1
+        wg_net=${wg_info%%|*}
+        if [[ -z $listen ]]; then listen=0.0.0.0:53; fi
+        jq -e --arg p "$port" --arg s "${DEN_CLIENT_SOCKS_DNS_PORT:-10808}" '
+            .client.wireguard.listenPort | tostring | .!=$p and .!=$s' "$state" >/dev/null || return 1
+    fi
     if [[ -z $listen ]]; then
         lan_ip=$("$ip" -4 -o addr show dev "$iface" scope global 2>/dev/null | awk 'NR==1 {sub(/\/.*/, "", $4); print $4}') || lan_ip=''
         if [[ $lan_ip =~ ^([0-9]{1,3}\.){3}[0-9]{1,3}$ ]]; then
@@ -469,22 +480,47 @@ flush table inet den_tproxy
 table inet den_tproxy {
     chain prerouting {
         type filter hook prerouting priority mangle; policy accept;
-        iifname != "$iface" return
 EOF
+    if [[ $wireguard == true ]]; then
+        printf '        iifname "%s" ip saddr %s goto prerouting_ipv4\n' "$wg_if" "$wg_net" >> "$stage/nft-tproxy.conf" || return 1
+    fi
+    printf '        iifname != "%s" return\n' "$iface" >> "$stage/nft-tproxy.conf" || return 1
     if [[ $ipv6 == true ]]; then
         printf '%s\n' '        meta nfproto ipv6 meta l4proto { tcp, udp } goto prerouting_ipv6' >> "$stage/nft-tproxy.conf" || return 1
     fi
     cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
         meta nfproto != ipv4 return
         ip saddr != $cidr return
+EOF
+    if [[ $wireguard == true ]]; then
+        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
+        goto prerouting_ipv4
+    }
+    chain prerouting_ipv4 {
+EOF
+    fi
+    cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
         meta l4proto != { tcp, udp } return
         fib daddr type local th dport 53 return
         fib daddr type { local, broadcast, multicast } return
         ip daddr { 0.0.0.0/8, 10.0.0.0/8, 100.64.0.0/10, 127.0.0.0/8, 169.254.0.0/16, 172.16.0.0/12, 192.0.0.0/24, 192.0.2.0/24, 192.168.0.0/16, 192.88.99.0/24, 198.18.0.0/15, 198.51.100.0/24, 203.0.113.0/24, 224.0.0.0/4, 240.0.0.0/4 } return
         ip daddr $cidr return
+EOF
+    if [[ $wireguard == true ]]; then
+        printf '        ip daddr %s return\n' "$wg_net" >> "$stage/nft-tproxy.conf" || return 1
+    fi
+    cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
         meta l4proto { tcp, udp } meta mark set $fw tproxy ip to :$port accept
     }
 EOF
+    if [[ $wireguard == true ]]; then
+        cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
+    chain wg_postrouting {
+        type nat hook postrouting priority srcnat; policy accept;
+        ip saddr $wg_net oifname "$iface" masquerade
+    }
+EOF
+    fi
     if [[ $ipv6 == true ]]; then
         cat >> "$stage/nft-tproxy.conf" <<EOF || return 1
     chain prerouting_ipv6 {
@@ -623,6 +659,7 @@ EOF
         fi
         chmod "$mode" "$stage/$unit" && printf '%s|%s/%s|%s\n' "$unit" "$units" "$unit" "$mode" >> "$manifest" || return 1
     done
+    if [[ $wireguard == true ]]; then den_client_wg_render "$state" "$stage" "$manifest" || return 1; fi
 )
 
 den_client_validate() (
@@ -643,6 +680,9 @@ den_client_validate() (
             [[ -s $stage/$file && ! -L $stage/$file ]] || return 1
         elif [[ $file == adblock-allow.txt || $file == adblock-block.txt ]]; then
             [[ -f $stage/$file && ! -L $stage/$file ]] && cmp -s "$stage/$file" "$expected/$file" || return 1
+        elif [[ $file == wg0.conf ]]; then
+            [[ -f $stage/$file && ! -L $stage/$file && $(_den_file_mode "$stage/$file") == 600 ]] &&
+                cmp -s "$stage/$file" "$expected/$file" || return 1
         else
             [[ -s $stage/$file ]] && cmp -s "$stage/$file" "$expected/$file" || return 1
         fi

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-if [[ ${1:-} == ddns ]]; then set +x; fi
+if [[ ${1:-} == ddns || ${1:-} == wg ]]; then set +x; fi
 set -euo pipefail
 case ":$PATH:" in *:/usr/local/bin:*) ;; *) export PATH="$PATH:/usr/local/bin" ;; esac
 
@@ -9,7 +9,7 @@ DEN_BIN=${DEN_BIN:-${lib%/lib}/den}
 source "$lib/common.sh"
 source "$lib/platform.sh"
 source "$lib/service.sh"
-for module in state txn assets server landing relay client ddns menu; do source "$lib/$module.sh"; done
+for module in state txn assets server landing relay client ddns wg menu; do source "$lib/$module.sh"; done
 
 usage() {
     cat <<'EOF'
@@ -37,6 +37,9 @@ usage() {
   den adblock allow | unallow | block | unblock <domain> (client)
   den ddns enable --domain <domain> [--cf-token <token>] [--ipv4|--no-ipv4] [--ipv6|--no-ipv6] [--proxied] [--interval <min>]
   den ddns disable | status | run [--force]
+  den wg enable --endpoint host [--listen-port 51820] [--public-port 51820] [--subnet 172.16.66.1/24] [--mtu 1420] [--iface wg0]
+  den wg disable | status (client)
+  den wg peer list | add name [--address ip/32] [--public-key key] | del name | show [name] [--qr]
 EOF
 }
 
@@ -72,6 +75,7 @@ den_activate() {
     fi
     if [[ $role == relay ]]; then den_relay_switch || return 1; fi
     for service in "$@"; do
+        if [[ $service == den-wg ]]; then : > "$DEN_TXN_DIR/client-wg-starting" || return 1; fi
         den_svc_enable "$service" || return 1
         if [[ $service == nginx ]]; then
             den_svc_reload nginx || den_svc_restart nginx || return 1
@@ -94,14 +98,31 @@ den_server_activate() {
 
 den_client_activate() {
     local was_ipv6=false ipv6=false
+    local old_wg_if='' wg_if='' wg_script=${DEN_WG_SCRIPT:-$DEN_ETC_DIR/wg-route.sh} ip=${DEN_IP_BIN:-ip}
     if jq -e '.client.ipv6==true' "$DEN_TXN_BACKUP_DIR/state" >/dev/null 2>&1; then was_ipv6=true; fi
     if jq -e '.client.ipv6==true' "$candidate" >/dev/null; then ipv6=true; fi
     # 服务重启时会使用已替换的脚本，旧脚本的 IPv6 stop 不一定能执行。
     if [[ $was_ipv6 == false && $ipv6 == true ]]; then
         : > "$DEN_TXN_DIR/client-ipv6-activated" || return 1
     fi
-    den_activate "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}" den-xray den-mosdns den-tproxy || return 1
-    if [[ $was_ipv6 == true && $ipv6 == false ]]; then den_client_ipv6_route_clear; fi
+    if [[ -f $DEN_TXN_BACKUP_DIR/state ]]; then
+        old_wg_if=$(jq -r '.client.wireguard | if .enabled==true then .interface else "" end' "$DEN_TXN_BACKUP_DIR/state") || return 1
+    fi
+    wg_if=$(jq -r '.client.wireguard | if .enabled==true then .interface else "" end' "$candidate") || return 1
+    set -- den-xray den-mosdns den-tproxy
+    if [[ -n $wg_if || -n $old_wg_if ]]; then
+        : > "$DEN_TXN_DIR/client-wg-touched" || return 1
+        if [[ -n $wg_if ]]; then
+            if [[ -n $old_wg_if && $wg_if != "$old_wg_if" ]] && "$ip" link show dev "$old_wg_if" >/dev/null 2>&1; then
+                "$ip" link del dev "$old_wg_if" || return 1
+            fi
+            set -- "$@" den-wg
+        else
+            den_service_stop_disable den-wg && "$wg_script" stop || return 1
+        fi
+    fi
+    den_activate "${DEN_CLIENT_SYSCTL_CONF:-/etc/sysctl.d/99-den-client.conf}" "$@" || return 1
+    if [[ $was_ipv6 == true && $ipv6 == false ]]; then den_client_ipv6_route_clear || return 1; fi
 }
 
 den_landing_activate() {
@@ -111,7 +132,9 @@ den_landing_activate() {
 den_role_services() {
     case $role in
         server) echo 'den-xray den-mosdns nginx' ;;
-        client) echo 'den-xray den-mosdns den-tproxy' ;;
+        client)
+            echo 'den-xray den-mosdns den-tproxy'
+            if jq -e '.client.wireguard.enabled==true' "${1:-$state}" >/dev/null; then echo den-wg; fi ;;
         landing) echo den-xray ;;
         relay)
             if [[ $DEN_INIT == systemd ]]; then echo 'den-xray den-relay-nft den-relay-dns.timer'
@@ -121,10 +144,10 @@ den_role_services() {
 
 den_service_enabled() {
     if [[ $DEN_INIT == systemd ]]; then _den_svc_exec systemctl is-enabled --quiet "$1"
-    else [[ -e /etc/runlevels/default/$1 ]]; fi
+    else [[ -e ${DEN_OPENRC_RUNLEVEL_DIR:-/etc/runlevels}/default/$1 ]]; fi
 }
 
-den_relay_disable() {
+den_service_stop_disable() {
     if den_svc_is_active "$1" >/dev/null 2>&1; then den_svc_stop "$1" 2>/dev/null || return 1; fi
     if den_service_enabled "$1"; then den_svc_disable "$1" 2>/dev/null || return 1; fi
 }
@@ -135,10 +158,10 @@ den_relay_switch() {
             "${DEN_SYSCTL_CMD:-sysctl}" -w net.ipv4.ip_forward=1 || return 1
         fi
     else
-        den_relay_disable den-relay-nft || return 1
+        den_service_stop_disable den-relay-nft || return 1
     fi
-    if [[ $need_xray != true ]]; then den_relay_disable den-xray || return 1; fi
-    if [[ $DEN_INIT == systemd && $refresh == 0 ]]; then den_relay_disable den-relay-dns.timer || return 1; fi
+    if [[ $need_xray != true ]]; then den_service_stop_disable den-xray || return 1; fi
+    if [[ $DEN_INIT == systemd && $refresh == 0 ]]; then den_service_stop_disable den-relay-dns.timer || return 1; fi
 }
 
 den_relay_activate() {
@@ -208,17 +231,53 @@ _den_landing_rollback_hook() { den_restore_services den-xray; }
 _den_relay_rollback_hook() { den_restore_services $(den_role_services); }
 _den_server_rollback_hook() { den_restore_services den-xray den-mosdns nginx; }
 _den_client_rollback_hook() {
+    local failed=0
     if [[ -f $DEN_TXN_DIR/client-ipv6-activated ]]; then den_client_ipv6_route_clear; fi
-    den_restore_services den-xray den-mosdns den-tproxy
+    den_restore_services den-xray den-mosdns den-tproxy || failed=1
+    if [[ -f $DEN_TXN_DIR/client-wg-touched ]]; then
+        if [[ -f $DEN_TXN_DIR/enabled-den-wg ]] && ! den_service_enabled den-wg; then
+            den_svc_enable den-wg || failed=1
+        fi
+        if [[ -f $DEN_TXN_DIR/active-den-wg ]]; then den_svc_restart den-wg || failed=1; fi
+    fi
+    return "$failed"
+}
+
+_den_client_wg_before_restore() {
+    [[ -f $DEN_TXN_DIR/client-wg-starting ]] || return 0
+    if den_svc_is_active den-wg >/dev/null 2>&1; then den_svc_stop den-wg || return 1; fi
+    "${DEN_WG_SCRIPT:-$DEN_ETC_DIR/wg-route.sh}" stop || return 1
+    if [[ ! -f $DEN_TXN_DIR/enabled-den-wg ]] && den_service_enabled den-wg; then
+        den_svc_disable den-wg || return 1
+    fi
+    rm -f "$DEN_TXN_DIR/client-wg-starting"
 }
 
 den_render_checked() {
+    local DEN_WG_STAGE_PRIVKEY=''
     if [[ -f $work/base ]]; then
         cmp -s "$work/base" "$DEN_STATE_FILE" || { den_log_error '状态已变化，请重试'; return 1; }
     elif [[ -e $DEN_STATE_FILE ]]; then
         den_log_error '状态已变化，请重试'; return 1
     fi
+    if [[ -n $wg_key_dest ]]; then
+        if [[ -e $wg_key_dest || -L $wg_key_dest ]]; then
+            den_log_error 'WireGuard 私钥目标已存在，请重试'
+            return 1
+        fi
+        den_atomic_write_file "$2/wg-private.key" "$work/wg-private.key" 0600 || return 1
+        if [[ $action == wg_enable ]]; then DEN_WG_STAGE_PRIVKEY=$2/wg-private.key; fi
+    fi
     "den_${role}_render" "$@" || return 1
+    if [[ -n $wg_key_dest ]]; then
+        if [[ ! $wg_key_dest =~ ^/[a-zA-Z0-9_./+-]+$ ]] ||
+            awk -F'|' -v file="$wg_key_dest" '$2==file {found=1} END {exit !found}' "$3"; then
+            den_log_error 'WireGuard 私钥路径与配置冲突'
+            return 1
+        fi
+        cp "$3" "$2/.role-manifest" &&
+            printf 'wg-private.key|%s|0600\n' "$wg_key_dest" >> "$3" || return 1
+    fi
     if [[ $role == relay && $DEN_INIT == openrc ]]; then den_relay_cron_plan "$2" "$3" || return 1; fi
     if [[ $action == den_relay_rproxy_enable || $action == den_client_fwd0_enable ]]; then
         local prefix=rproxy
@@ -260,15 +319,23 @@ den_render_checked() {
 }
 
 den_validate_checked() {
-    local manifest=$3
+    local manifest=$3 DEN_WG_STAGE_PRIVKEY=''
     if [[ -f $2/.role-manifest ]]; then manifest=$2/.role-manifest; fi
+    if [[ -n $wg_key_dest ]]; then
+        _den_wg_read_key "$2/wg-private.key" >/dev/null &&
+            cmp -s "$2/wg-private.key" "$work/wg-private.key" || return 1
+        if [[ $action == wg_enable ]]; then DEN_WG_STAGE_PRIVKEY=$2/wg-private.key; fi
+    fi
     "den_${role}_validate" "$1" "$2" "$manifest"
 }
 
 den_activate_checked() {
-    local service
-    for service in $(den_role_services); do
-        if [[ $role == relay || $role == landing ]] && den_service_enabled "$service"; then : > "$DEN_TXN_DIR/enabled-$service" || return 1; fi
+    local service services
+    services=$(den_role_services "$candidate") || return 1
+    if [[ $role == client && $services != *den-wg ]] &&
+        jq -e '.client.wireguard.enabled==true' "$DEN_TXN_BACKUP_DIR/state" >/dev/null 2>&1; then services+=" den-wg"; fi
+    for service in $services; do
+        if [[ $role == relay || $role == landing || $service == den-wg ]] && den_service_enabled "$service"; then : > "$DEN_TXN_DIR/enabled-$service" || return 1; fi
         if den_svc_is_active "$service" 2>/dev/null; then : > "$DEN_TXN_DIR/active-$service" || return 1; fi
     done
     : > "$DEN_TXN_DIR/services-saved" || return 1
@@ -277,10 +344,22 @@ den_activate_checked() {
 
 den_change() (
     local action=$1 work next node
+    local wg_key_dest='' before_restore=''
     shift
     umask 077
     work=$(mktemp -d "${TMPDIR:-/tmp}/den-cli.XXXXXXXX") || return 1
     trap 'rm -rf "$work"' EXIT
+    if [[ $role == client ]]; then before_restore=_den_client_wg_before_restore; fi
+    case $action in
+        wg_*|den_client_wg_*)
+            if [[ -e $DEN_TXN_JOURNAL ]]; then
+                (
+                    den_txn_lock || return 1
+                    trap den_txn_unlock EXIT
+                    den_txn_recover_if_needed _den_client_rollback_hook "$before_restore"
+                ) || return 1
+            fi ;;
+    esac
     next=$work/next
     if [[ -f $state ]]; then
         cat "$state" > "$work/base" && jq -e --arg role "$role" '.role==$role' "$work/base" >/dev/null || return 1
@@ -315,11 +394,12 @@ den_change() (
                 if [[ $role == client || $role == server ]]; then den_install_binary_asset mosdns "$DEN_ARCH" && den_update_rules || return 1; fi
             fi ;;
         apply) cp "$work/base" "$next" || return 1 ;;
+        wg_enable|wg_peer_add) "_den_${action}_candidate" "$@" || return 1 ;;
         node_add) den_client_node_add "$work/base" "$1" "$next" "$2" || usage_error '节点无效或重复' ;;
-        den_client_adblock_*|den_ddns_*) "$action" "$work/base" "$@" "$next" || return 1 ;;
+        den_client_adblock_*|den_ddns_*|den_client_wg_*) "$action" "$work/base" "$@" "$next" || return 1 ;;
         *) "$action" "$work/base" "$@" "$next" || usage_error '用户、节点或转发规则无效，请检查标识、端口及替代主节点' ;;
     esac
-    den_txn_apply "$next" den_render_checked den_validate_checked den_activate_checked '' "_den_${role}_rollback_hook" 2>&1 >/dev/null | den_redact >&2 || {
+    den_txn_apply "$next" den_render_checked den_validate_checked den_activate_checked '' "_den_${role}_rollback_hook" "$before_restore" 2>&1 >/dev/null | den_redact >&2 || {
         den_log_error '配置事务失败'; return 1;
     }
     if [[ $action == install && ( $role == server || $role == landing ) ]]; then "den_${role}_share_info" "$state" "$user" --qr; fi
@@ -359,7 +439,8 @@ den_cmd_status() {
                 "RproxyC: \(if .rproxyC.enabled then "\(.rproxyC.serverHost):\(.rproxyC.serverPort) \(.rproxyC.security) 映射数 \(.rproxyC.mappings|length)" else "off" end)",
                 "FWD0: \(if .fwd0.enabled then "\(.fwd0.listenPort) -> \(.fwd0.publicHost):\(.fwd0.publicPort) TLS 用户数 \(.fwd0.users|length)" else "off" end)"' "$state" || return 1
             den_client_resolve_dns_mode "$state" | awk -F'|' '{print "国外 DNS: "$1 ($3==""?"":" ("$3")")}' || return 1
-            den_client_adblock_status "$state" || return 1 ;;
+            den_client_adblock_status "$state" || return 1
+            if jq -e '.client|has("wireguard")' "$state" >/dev/null; then den_client_wg_status "$state" || return 1; fi ;;
         server) jq -r '"用户数: \(.server.users|length)"' "$state" || return 1 ;;
         landing)
             jq -r '.landing | "域名: \(.domain)\n监听端口: \(.listenPort)\n公网端口: \(.publicPort)",
@@ -437,6 +518,92 @@ den_ddns_command() {
                 den_change den_ddns_enable "$domain" "$ipv4" "$ipv6" "$proxied" "$interval" "$token_file" &&
                 den_ddns_sync_committed ;;
         *) usage_error '未知 DDNS 操作' ;;
+    esac
+}
+
+_den_wg_enable_candidate() {
+    local file public_key
+    file=$(jq -r '.client.wireguard.privateKeyFile // ""' "$work/base") || return 1
+    file=${file:-${DEN_WG_DIR:-$DEN_ETC_DIR/wg}/server.key}
+    if [[ ! -e $file && ! -L $file ]]; then
+        den_wg_save_key "$(den_wg_genkey)" "$work/wg-private.key" ||
+            { den_log_error '无法生成 WireGuard 服务端私钥，请检查 wg 是否可用'; return 1; }
+        wg_key_dest=$file
+        public_key=$(den_wg_pubkey < "$work/wg-private.key") || return 1
+    else
+        public_key=$(_den_wg_read_key "$file" | den_wg_pubkey) ||
+            { den_log_error '无法读取 WireGuard 服务端私钥或生成公钥'; return 1; }
+    fi
+    den_client_wg_enable "$work/base" "$@" "$file" "$public_key" "$next"
+}
+
+_den_wg_peer_add_candidate() {
+    local name=$1 address=$2 public_key=$3 file=''
+    if [[ -z $address ]]; then address=$(den_wg_next_peer_ip "$work/base") || return 1; fi
+    if [[ -z $public_key ]]; then
+        den_wg_save_key "$(den_wg_genkey)" "$work/wg-private.key" ||
+            { den_log_error '无法生成 WireGuard Peer 私钥，请检查 wg 是否可用'; return 1; }
+        public_key=$(den_wg_pubkey < "$work/wg-private.key") || return 1
+        file=${public_key%=}
+        file=${DEN_WG_DIR:-$DEN_ETC_DIR/wg}/peer-${file//\//_}.key
+        wg_key_dest=$file
+    fi
+    den_client_wg_peer_add "$work/base" "$name" "$address" "$public_key" "$file" "$next"
+}
+
+den_wg_command() {
+    local operation=${1:-} name='' address='' public_key='' endpoint=''
+    local listen=51820 public=51820 subnet=172.16.66.1/24 mtu=1420 iface=wg0 seen='|' value
+    [[ $# -gt 0 ]] || usage_error '缺少 WireGuard 操作'
+    shift
+    den_load_state client || return 1
+    if [[ $operation == peer ]]; then
+        operation=peer_${1:-}
+        if [[ $# -gt 0 ]]; then shift; fi
+    fi
+    case $operation in
+        status) [[ $# == 0 ]] || usage_error 'WireGuard status 参数错误'; den_client_wg_status "$state"; return ;;
+        peer_list) [[ $# == 0 ]] || usage_error 'WireGuard peer list 参数错误'; den_client_wg_peer_list "$state"; return ;;
+        peer_show) den_client_wg_peer_show "$state" "$@"; return ;;
+        disable) [[ $# == 0 ]] || usage_error 'WireGuard disable 参数错误' ;;
+        peer_del) [[ $# == 1 && $1 =~ ^[A-Za-z0-9_-]+$ ]] || usage_error '需要合法的 WireGuard Peer 名称' ;;
+        peer_add|enable)
+            if [[ $operation == peer_add ]]; then
+                [[ ${1:-} =~ ^[A-Za-z0-9_-]+$ ]] || usage_error '需要合法的 WireGuard Peer 名称'
+                name=$1
+                shift
+            fi
+            while (( $# )); do
+                [[ $seen != *"|$1|"* && -n ${2:-} && $2 != --* ]] || usage_error '重复选项或缺少 WireGuard 参数值'
+                seen="$seen$1|"
+                case $operation:$1 in
+                    enable:--endpoint) endpoint=$2 ;;
+                    enable:--listen-port) listen=$2 ;;
+                    enable:--public-port) public=$2 ;;
+                    enable:--subnet) subnet=$2 ;;
+                    enable:--mtu) mtu=$2 ;;
+                    enable:--iface) iface=$2 ;;
+                    peer_add:--address) address=$2 ;;
+                    peer_add:--public-key)
+                        _den_wg_key_check "$2" || usage_error 'WireGuard Peer 公钥无效'
+                        public_key=$2 ;;
+                    *) usage_error '未知 WireGuard 参数' ;;
+                esac
+                shift 2
+            done ;;
+        *) usage_error '未知 WireGuard 操作' ;;
+    esac
+    den_require_root
+    den_check_platform || return 1
+    case $operation in
+        enable)
+            [[ -n $endpoint ]] || usage_error '需要 --endpoint'
+            for value in "$listen" "$public" "$mtu"; do
+                [[ $value =~ ^[1-9][0-9]{0,4}$ ]] || usage_error 'WireGuard 端口或 MTU 无效'
+            done
+            den_change wg_enable "$endpoint" "$listen" "$public" "$subnet" "$mtu" "$iface" ;;
+        peer_add) den_change wg_peer_add "$name" "$address" "$public_key" ;;
+        *) den_change "den_client_wg_$operation" "$@" ;;
     esac
 }
 
@@ -599,16 +766,23 @@ den_cmd_uninstall() (
     if den_detect_os >/dev/null 2>&1; then den_detect_init >/dev/null 2>&1 || true; fi
     den_ddns_remove_service || return 1
     local svc tproxy_sh=${DEN_CLIENT_TPROXY_SCRIPT:-$DEN_ETC_DIR/tproxy-route.sh}
+    local wg_script=${DEN_WG_SCRIPT:-$DEN_ETC_DIR/wg-route.sh} wg_conf=${DEN_WG_CONF:-$DEN_ETC_DIR/wg0.conf}
     local relay_sh=${DEN_RELAY_NFT_SCRIPT:-$DEN_ETC_DIR/relay-nft.sh} nft=${DEN_NFT_BIN:-nft}
     local cron=${DEN_RELAY_CRON_FILE:-/etc/crontabs/root} nginx_conf=${DEN_NGINX_CONF:-/etc/nginx/conf.d/den.conf}
     local install_dir=${DEN_INSTALL_DIR:-/opt/den} bin_link=${DEN_BIN_LINK:-/usr/local/bin/den}
     local lib_link=${DEN_LIB_LINK:-/usr/local/lib/den} dir unit sys_file removed_nginx=0 tmp_cron
-    for svc in den-tproxy den-relay-dns.timer den-relay-nft den-xray den-mosdns; do
+    for svc in den-wg den-tproxy den-relay-dns.timer den-relay-nft den-xray den-mosdns; do
         if [[ -n ${DEN_INIT:-} ]]; then
             den_svc_stop "$svc" >/dev/null 2>&1 || true
             den_svc_disable "$svc" >/dev/null 2>&1 || true
         fi
     done
+    if [[ -f $wg_script ]]; then
+        /bin/sh "$wg_script" stop >/dev/null 2>&1 || true
+        rm -f "$wg_script" "$wg_conf"
+    fi
+    rm -f "${DEN_CLIENT_UNIT_DIR_SYSTEMD:-/etc/systemd/system}/den-wg.service" \
+        "${DEN_CLIENT_UNIT_DIR_OPENRC:-/etc/init.d}/den-wg"
     if [[ -x $tproxy_sh ]]; then "$tproxy_sh" stop >/dev/null 2>&1 || true; fi
     "$nft" delete table inet den_tproxy >/dev/null 2>&1 || true
     if [[ -x $relay_sh ]]; then "$relay_sh" stop >/dev/null 2>&1 || true; fi
@@ -798,6 +972,7 @@ den_main() {
         uninstall) den_cmd_uninstall "$@"; return ;;
         rproxy|fwd0) den_home_command "$cmd" "$@"; return ;;
         ddns) den_ddns_command "$@"; return ;;
+        wg) den_wg_command "$@"; return ;;
         user|node|rules|forward|cert|adblock|ipv6) [[ $# -gt 0 ]] || usage_error '缺少操作'; shift ;;
         help|-h|--help|version|-v|--version|platform|menu|status|apply)
             [[ $# == 0 ]] || usage_error '多余参数'; sub='' ;;

@@ -59,7 +59,7 @@ _den_txn_restore() {
 }
 
 _den_txn_rollback() (
-    local hook="${1:-}" entries entry failed=0 index=0
+    local hook="${1:-}" before_restore="${2:-}" entries entry failed=0 index=0
     _den_txn_paths
     umask 077
     local TMPDIR="$DEN_TXN_DIR"
@@ -69,6 +69,9 @@ _den_txn_rollback() (
         .[0] | (.files | reverse[]),
         {dest:.stateFile, existed:.stateExisted, backup:.stateBackup, mode:.stateMode} end
     ' "$DEN_TXN_JOURNAL" 2>/dev/null) || { den_log_error '事务日志无法读取，保留事务'; return 1; }
+    if [[ -n $before_restore ]]; then
+        "$before_restore" || { den_log_error '恢复文件前的回滚钩子失败，保留事务'; return 1; }
+    fi
     while IFS= read -r entry; do
         index=$((index + 1))
         if ! _den_txn_restore "$entry"; then
@@ -90,7 +93,7 @@ den_txn_recover_if_needed() {
     _den_txn_paths
     [[ -e "$DEN_TXN_JOURNAL" ]] || return 0
     den_log_warn '发现未提交事务，开始回滚'
-    _den_txn_rollback "${1:-}"
+    _den_txn_rollback "$@"
 }
 
 _den_txn_manifest() {
@@ -154,13 +157,14 @@ _den_txn_activate() {
 
 den_txn_apply() (
     local candidate="$1" render_fn="$2" validate_fn="$3" activate_fn="$4" health_fn="${5:-}" hook="${6:-}"
+    local before_restore=${7:-}
     local staging='' manifest plan relative dest mode count=0 state_file="$DEN_STATE_FILE" prev_file="$DEN_STATE_PREV_FILE"
     if [[ "$state_file" == "$_DEN_INITIAL_ETC_DIR/state.json" ]]; then state_file="$DEN_ETC_DIR/state.json"; fi
     if [[ "$prev_file" == "$_DEN_INITIAL_ETC_DIR/state.prev.json" ]]; then prev_file="$DEN_ETC_DIR/state.prev.json"; fi
     umask 077
     den_require_jq && den_txn_lock || return 1
     trap 'if [[ -n "$staging" ]]; then rm -rf "$staging"; fi; den_txn_unlock' EXIT
-    den_txn_recover_if_needed "$hook" || return 1
+    den_txn_recover_if_needed "$hook" "$before_restore" || return 1
     den_state_validate "$candidate" || return 1
     mkdir -p "$DEN_ETC_DIR" || return 1
     local base
@@ -175,7 +179,7 @@ den_txn_apply() (
     _den_txn_prepare || { rm -rf "$DEN_TXN_DIR"; return 1; }
     while IFS='|' read -r relative dest mode; do
         if ! den_atomic_write_file "$dest" "$staging/$relative" "$mode"; then
-            _den_txn_rollback "$hook" || return 1
+            _den_txn_rollback "$hook" "$before_restore" || return 1
             return 1
         fi
         count=$((count + 1))
@@ -185,7 +189,7 @@ den_txn_apply() (
         fi
     done < "$plan"
     if ! _den_txn_activate; then
-        _den_txn_rollback "$hook" || return 1
+        _den_txn_rollback "$hook" "$before_restore" || return 1
         return 1
     fi
     rm -rf "$DEN_TXN_DIR"

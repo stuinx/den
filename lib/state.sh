@@ -98,6 +98,21 @@ den_state_validate() {
         def fwd0: (.domain|hostname) and (.publicHost|host) and (.publicPort|port) and
             (.listenPort!=12345 and .listenPort!=10808) and
             (.path|test("[[:cntrl:]]|\\.\\.|//")|not) and ((.port=.listenPort)|server);
+        def wg_key: type=="string" and test("\\A[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=\\z");
+        def wg_subnet: cidr and (split("/") | (.[1]|tonumber) as $prefix |
+            (pow(2;32-$prefix)) as $size |
+            ((.[0] | split(".") | reduce .[] as $octet (0; . * 256 + ($octet|tonumber))) % $size) as $offset |
+            $prefix>=8 and $prefix<=30 and $offset>0 and $offset<($size-1));
+        def wg_peer: type=="object" and (.name|text and test("\\A[A-Za-z0-9_-]+\\z")) and
+            (.address|cidr and endswith("/32")) and (.publicKey|wg_key) and
+            ((has("privateKeyFile")|not) or (.privateKeyFile|type=="string"));
+        def wg($client):
+            (.interface|text and test("\\A[a-zA-Z0-9_-]{1,15}\\z") and .!=$client.lanInterface) and
+            (.endpointHost|host or ipv6) and (.listenPort|port and .!=12345 and .!=10808 and
+                ($client.fwd0.enabled!=true or .!=$client.fwd0.listenPort)) and (.publicPort|port) and
+            (.subnetCidr|wg_subnet) and (.mtu|type=="number" and floor==. and .>=1280 and .<=1500) and
+            (.privateKeyFile|text) and (.publicKey|wg_key) and
+            (.peers|type=="array" and all(.[];wg_peer) and distinct(.name) and distinct(.address) and distinct(.publicKey));
         def relay: type=="object" and ipv6_option and (.engine=="auto" or .engine=="nft" or .engine=="xray") and
             (.forwards|type=="array" and all(.[];forward) and distinct(.name)) and
             feature("rproxyS";rps) and
@@ -108,6 +123,8 @@ den_state_validate() {
             and ((has("hasDoH")|not) or (.hasDoH|type=="boolean")) and .protocol == "vless" and .transport == "xhttp" and .tls == true and (.sni | token);
         def client: type == "object" and ipv6_option and (.lanInterface | token) and (.lanCidr | cidr)
             and feature("rproxyC";rpc) and feature("fwd0";fwd0)
+            and ((has("wireguard")|not) or (.wireguard|type=="object"))
+            and (. as $client | .wireguard.enabled!=true or feature("wireguard";wg($client)))
             and ((has("adblock")|not) or (.adblock|adblock))
             and (.chinaDns | type == "array" and length > 0 and all(.[]; dns))
             and ((has("fallbackDoh")|not) or (.fallbackDoh|token and test("\\Ahttps://[A-Za-z0-9.-]+(:[0-9]+)?([/?][^|[:cntrl:]]*)?\\z")))
