@@ -184,7 +184,6 @@ func clientXray(st *state.State, opts Options, dnsAddr netip.Addr) (object, erro
 		var routesAdded []object
 		outbounds, routesAdded = addReverse(outbounds, r)
 		routes = append(routesAdded, routes...)
-		config["reverse"] = object{"bridges": []object{{"tag": "den-bridge", "domain": "den-rproxy.internal"}}}
 	}
 	for i, fwd := range []*state.FwdConfig{c.Fwd0, c.Fwd1} {
 		if fwd == nil || !fwd.Enabled {
@@ -339,28 +338,32 @@ func fwdInbound(fwd *state.FwdConfig, tag string, port int, opts Options) (objec
 }
 
 func addReverse(outbounds []object, r *state.RproxyConfig) ([]object, []object) {
-	const bridge = "den-bridge"
-	const portal = "rproxy-bridge"
-	stream := marked(object{"network": "tcp"})
-	if r.Security != "none" {
+	const bridge = "bridge"
+	security := r.Security
+	if security == "" {
+		security = "tls"
+	}
+	stream := object{"network": "tcp", "security": security, "sockopt": object{
+		"mark": 2, "tcpNoDelay": true, "tcpKeepAliveInterval": 15, "tcpKeepAliveIdle": 60,
+	}}
+	if security == "tls" {
 		sni := r.SNI
 		if sni == "" {
 			sni = r.ServerHost
 		}
-		stream["security"] = "tls"
 		stream["tlsSettings"] = object{"serverName": sni, "fingerprint": "ios"}
 	}
-	outbounds = append(outbounds, object{"tag": portal, "protocol": "vless", "streamSettings": stream,
-		"settings": object{"vnext": []object{{"address": r.ServerHost, "port": r.ServerPort,
-			"users": []object{{"id": r.UUID, "encryption": "none"}}}}}})
-	routes := []object{{"type": "field", "inboundTag": []string{bridge},
-		"domain": []string{"full:den-rproxy.internal"}, "outboundTag": portal}}
-	for i, mapping := range r.Mappings {
-		tag := fmt.Sprintf("den-rproxy-map-%d", i)
+	outbounds = append(outbounds, object{"tag": "rproxy-bridge", "protocol": "vless", "streamSettings": stream,
+		"settings": object{"address": r.ServerHost, "port": r.ServerPort, "id": r.UUID,
+			"encryption": "none", "reverse": object{"tag": bridge}}})
+	var routes []object
+	for _, mapping := range r.Mappings {
+		tag := "rproxy-map-" + mapping.Name
 		outbounds = append(outbounds, object{"tag": tag, "protocol": "freedom", "streamSettings": marked(nil),
-			"settings": object{"redirect": net.JoinHostPort(mapping.TargetHost, strconv.Itoa(mapping.TargetPort))}})
+			"settings": object{"redirect": net.JoinHostPort(mapping.TargetHost, strconv.Itoa(mapping.TargetPort)),
+				"finalRules": []object{{"action": "allow"}}}})
 		routes = append(routes, object{"type": "field", "inboundTag": []string{bridge},
-			"ip": []string{"127.0.0.1", "::1"}, "port": strconv.Itoa(mapping.ExtPort),
+			"ip": []string{"127.0.0.1"}, "port": strconv.Itoa(mapping.ExtPort),
 			"network": network(mapping.Proto), "outboundTag": tag})
 	}
 	return outbounds, append(routes, object{"type": "field", "inboundTag": []string{bridge}, "outboundTag": "block"})

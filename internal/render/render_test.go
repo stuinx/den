@@ -4,6 +4,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -223,5 +224,74 @@ func TestRenderRejectsInjectionAndConflicts(t *testing.T) {
 	client.Client.Fwd1 = &state.FwdConfig{Enabled: true, ListenPort: 18443}
 	if _, err := RenderClient(client, nil, Options{}); err == nil || !strings.Contains(err.Error(), "conflicts") {
 		t.Fatal("default and explicit FWD ports should conflict")
+	}
+}
+
+func TestRproxyVLESSReverse(t *testing.T) {
+	for _, tc := range []struct {
+		name, host, security, sni, wantSecurity, wantSNI string
+	}{
+		{"tls", "relay.example", "tls", "reverse.example", "tls", "reverse.example"},
+		{"default", "relay.example", "", "", "tls", "relay.example"},
+		{"none", "192.168.1.3", "none", "reverse.example", "none", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := clientFixture()
+			st.Client.RproxyC = &state.RproxyConfig{
+				Enabled: true, ServerHost: tc.host, ServerPort: 443, UUID: uuid, Security: tc.security, SNI: tc.sni,
+				Mappings: []state.RproxyMapping{{Name: "home", Tag: "custom", ExtPort: 18443, Proto: "tcp,udp",
+					TargetHost: "192.168.1.2", TargetPort: 8443}},
+			}
+			files, err := RenderClient(st, nil, Options{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			var config struct {
+				Reverse   json.RawMessage
+				Outbounds []map[string]any
+				Routing   struct{ Rules []map[string]any }
+			}
+			if err := json.Unmarshal(targetMap(t, files)["xray-client.json"].Content, &config); err != nil {
+				t.Fatal("cannot decode rendered Xray configuration")
+			}
+			if config.Reverse != nil {
+				t.Fatal("legacy top-level reverse configuration is present")
+			}
+			outbounds := make(map[string]map[string]any)
+			for _, outbound := range config.Outbounds {
+				tag, _ := outbound["tag"].(string)
+				outbounds[tag] = outbound
+			}
+			stream := map[string]any{"network": "tcp", "security": tc.wantSecurity, "sockopt": map[string]any{
+				"mark": float64(2), "tcpNoDelay": true, "tcpKeepAliveInterval": float64(15), "tcpKeepAliveIdle": float64(60),
+			}}
+			if tc.wantSNI != "" {
+				stream["tlsSettings"] = map[string]any{"serverName": tc.wantSNI, "fingerprint": "ios"}
+			}
+			wantBridge := map[string]any{
+				"tag": "rproxy-bridge", "protocol": "vless", "streamSettings": stream,
+				"settings": map[string]any{"address": tc.host, "port": float64(443), "id": uuid,
+					"encryption": "none", "reverse": map[string]any{"tag": "bridge"}},
+			}
+			if !reflect.DeepEqual(outbounds["rproxy-bridge"], wantBridge) {
+				t.Fatal("VLESS reverse outbound differs from expected configuration")
+			}
+			wantMapping := map[string]any{
+				"tag": "rproxy-map-home", "protocol": "freedom",
+				"streamSettings": map[string]any{"sockopt": map[string]any{"mark": float64(2)}},
+				"settings":       map[string]any{"redirect": "192.168.1.2:8443", "finalRules": []any{map[string]any{"action": "allow"}}},
+			}
+			if !reflect.DeepEqual(outbounds["rproxy-map-home"], wantMapping) {
+				t.Fatal("freedom mapping outbound differs from expected configuration")
+			}
+			wantRules := []map[string]any{
+				{"type": "field", "inboundTag": []any{"bridge"}, "ip": []any{"127.0.0.1"}, "port": "18443",
+					"network": "tcp,udp", "outboundTag": "rproxy-map-home"},
+				{"type": "field", "inboundTag": []any{"bridge"}, "outboundTag": "block"},
+			}
+			if len(config.Routing.Rules) < len(wantRules) || !reflect.DeepEqual(config.Routing.Rules[:len(wantRules)], wantRules) {
+				t.Fatal("reverse mapping and block fallback must precede the general routing rules")
+			}
+		})
 	}
 }

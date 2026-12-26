@@ -3,11 +3,17 @@ package app
 import (
 	"bytes"
 	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/base64"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"net/netip"
 	"net/url"
@@ -16,7 +22,9 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
+	"github.com/stuinx/den/internal/cert"
 	"github.com/stuinx/den/internal/render"
 	"github.com/stuinx/den/internal/rules"
 	"github.com/stuinx/den/internal/state"
@@ -454,5 +462,251 @@ func TestRulesUpdateCompilesReloadsAndRollsBack(t *testing.T) {
 	}
 	if bytes.Equal(read(t, lite), previous[lite]) {
 		t.Fatal("updated sources did not reach the lite rule assets")
+	}
+}
+
+func TestRproxyManagement(t *testing.T) {
+	a, _ := newApp(t)
+	ctx := context.Background()
+	installClient(t, a)
+	req := RproxyEnableRequest{ServerHost: "relay.example", ServerPort: 443, UUID: nodeUUID}
+	if err := a.RproxyEnable(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RproxyAdd(ctx, "home", 18443, "127.0.0.1", 18443, "", ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RproxyAdd(ctx, "dns", 18443, "127.0.0.1", 53, "udp", ""); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name, tag, proto, want string
+		port                   int
+	}{
+		{"home", "different", "tcp", "unique", 9000},
+		{"different", "home", "tcp", "unique", 9000},
+		{"other", "other", "tcp,udp", "port conflict", 18443},
+	} {
+		err := a.RproxyAdd(ctx, tc.name, tc.port, "127.0.0.1", 80, tc.proto, tc.tag)
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected %s, got %v", tc.want, err)
+		}
+	}
+	list, err := a.RproxyList(ctx)
+	if err != nil || !list.Enabled || list.SNI != req.ServerHost || list.Security != "tls" ||
+		len(list.Mappings) != 2 || list.Mappings[0].Proto != "tcp" || list.Mappings[0].Tag != "home" {
+		t.Fatalf("unexpected rproxy configuration: %v", err)
+	}
+	if err := a.RproxyDisable(ctx); err != nil {
+		t.Fatal(err)
+	}
+	list, err = a.RproxyList(ctx)
+	if err != nil || list.Enabled || len(list.Mappings) != 2 {
+		t.Fatalf("disable lost mappings or left rproxy enabled: %v", err)
+	}
+	req.Security = "none"
+	if err := a.RproxyEnable(ctx, req); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RproxyDel(ctx, "dns"); err != nil {
+		t.Fatal(err)
+	}
+	list, err = a.RproxyList(ctx)
+	if err != nil || !list.Enabled || len(list.Mappings) != 1 || list.Security != "none" || list.SNI != "" {
+		t.Fatalf("unexpected rproxy configuration after re-enable and delete: %v", err)
+	}
+	status, err := a.Status(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, value := range []any{list, status} {
+		data, err := json.Marshal(value)
+		if err != nil || bytes.Contains(data, []byte(nodeUUID)) {
+			t.Fatal("rproxy list or status exposed a UUID")
+		}
+	}
+}
+
+func forwardingCert(t *testing.T, dir string, serial int64) (string, string, string) {
+	t.Helper()
+	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	template := &x509.Certificate{SerialNumber: big.NewInt(serial), DNSNames: []string{"home.example"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, template, template, key.Public(), key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	private, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chainPath, keyPath, zipPath := dir+"/fullchain.pem", dir+"/privkey.pem", dir+"/cert.zip"
+	for path, block := range map[string]*pem.Block{
+		chainPath: {Type: "CERTIFICATE", Bytes: der},
+		keyPath:   {Type: "EC PRIVATE KEY", Bytes: private},
+	} {
+		if err := state.WriteAtomic(path, pem.EncodeToMemory(block), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := cert.ExportZip(chainPath, keyPath, zipPath); err != nil {
+		t.Fatal(err)
+	}
+	return chainPath, keyPath, zipPath
+}
+
+func TestFwdManagement(t *testing.T) {
+	a, _ := newApp(t)
+	ctx := context.Background()
+	installClient(t, a)
+	chain, key, archive := forwardingCert(t, t.TempDir(), 1)
+	req := FwdEnableRequest{Domain: "home.example", PublicHost: "public.example", PublicPort: 443, ZipPath: archive}
+	for i, which := range []string{"fwd0", "fwd1"} {
+		t.Run(which, func(t *testing.T) {
+			if err := a.FwdEnable(ctx, which, req); err != nil {
+				t.Fatal(err)
+			}
+			st, err := a.load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			slot, err := fwdSlot(st, which)
+			if err != nil || (*slot).Path != "/"+which || (*slot).ListenPort != 18443+i {
+				t.Fatalf("forwarding defaults not persisted: %v", err)
+			}
+			base := filepath.Join(a.Opts.EtcDir, "ssl", which)
+			if (*slot).Cert.CertFile != base+"-fullchain.pem" || (*slot).Cert.KeyFile != base+"-privkey.pem" {
+				t.Fatal("state did not reference permanent certificate locations")
+			}
+			for _, file := range []struct {
+				path, source string
+				mode         os.FileMode
+			}{
+				{base + "-fullchain.pem", chain, 0644}, {base + "-privkey.pem", key, 0600},
+			} {
+				info, err := os.Stat(file.path)
+				if err != nil || info.Mode().Perm() != file.mode || !bytes.Equal(read(t, file.path), read(t, file.source)) {
+					t.Fatalf("installed certificate material or mode incorrect: %v", err)
+				}
+			}
+			if err := a.FwdUserAdd(ctx, which, "guest", nodeUUID); err != nil {
+				t.Fatal(err)
+			}
+			list, err := a.FwdUserList(ctx, which)
+			if err != nil || strings.Join(list, ",") != "main,guest" {
+				t.Fatalf("forwarding list should contain only user IDs: %v", err)
+			}
+			share, err := a.FwdShow(ctx, which, "guest")
+			if err != nil || share.Transport != "xhttp" {
+				t.Fatalf("cannot show XHTTP link: %v", err)
+			}
+			link, err := url.Parse(share.Link)
+			if err != nil || link.Scheme != "vless" || link.User.Username() != nodeUUID || link.Host != "public.example:443" ||
+				link.Query().Get("path") != "/"+which || link.Query().Get("sni") != req.Domain {
+				t.Fatal("incorrect XHTTP pairing link")
+			}
+			if err := a.FwdSetTransport(ctx, which, "tcp"); err != nil {
+				t.Fatal(err)
+			}
+			share, err = a.FwdShow(ctx, which, "")
+			if err != nil || share.Transport != "tcp" || !strings.Contains(share.Link, "type=tcp") ||
+				strings.Contains(share.Link, "path=") || !strings.HasSuffix(share.Link, "#main") {
+				t.Fatal("incorrect default-user TCP pairing link")
+			}
+			if err := a.FwdUserDel(ctx, which, "guest"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.FwdShow(ctx, which, "guest"); err == nil {
+				t.Fatal("deleted user still has a pairing link")
+			}
+			if err := a.FwdDisable(ctx, which); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := a.FwdShow(ctx, which, ""); err == nil {
+				t.Fatal("disabled entry still returns a pairing link")
+			}
+		})
+	}
+}
+
+func TestFwdCertificateRollback(t *testing.T) {
+	a, runner := newApp(t)
+	ctx := context.Background()
+	installClient(t, a)
+	chain, key, archive := forwardingCert(t, t.TempDir(), 1)
+	req := FwdEnableRequest{Domain: "home.example", PublicHost: "public.example", PublicPort: 443, CertPath: chain, KeyPath: key, ZipPath: archive}
+	if err := a.FwdEnable(ctx, "fwd0", req); err == nil || !strings.Contains(err.Error(), "cannot be combined") {
+		t.Fatal("ZIP and PEM options must be mutually exclusive")
+	}
+	req.ZipPath = ""
+	if err := a.FwdEnable(ctx, "fwd0", req); err != nil {
+		t.Fatal(err)
+	}
+	req.CertPath, req.KeyPath = "", ""
+	if err := a.FwdEnable(ctx, "fwd0", req); err != nil {
+		t.Fatalf("existing certificate pair was not reusable: %v", err)
+	}
+	_, _, req.ZipPath = forwardingCert(t, t.TempDir(), 2)
+	req.Transport = "tcp"
+	base := filepath.Join(a.Opts.EtcDir, "ssl", "fwd0")
+	files := []string{a.Txn.StatePath, filepath.Join(a.Opts.EtcDir, "xray-client.json"), base + "-fullchain.pem", base + "-privkey.pem"}
+	old := make([][]byte, len(files))
+	for i, file := range files {
+		old[i] = read(t, file)
+	}
+	a.ValidateConfig = func(context.Context, *state.State, string, []txn.Target) error { return errors.New(nodeUUID) }
+	if err := a.FwdEnable(ctx, "fwd0", req); err == nil || strings.Contains(err.Error(), nodeUUID) {
+		t.Fatal("validation failure was ignored or leaked credentials")
+	}
+	for i, file := range files {
+		if !bytes.Equal(old[i], read(t, file)) {
+			t.Fatalf("validation failure modified %s", filepath.Base(file))
+		}
+	}
+	a.ValidateConfig = nil
+	runner.failOnce = true
+	if err := a.FwdEnable(ctx, "fwd0", req); err == nil || strings.Contains(err.Error(), nodeUUID) {
+		t.Fatal("activation failure was ignored or leaked credentials")
+	}
+	for i, file := range files {
+		if !bytes.Equal(old[i], read(t, file)) {
+			t.Fatalf("rollback failed to restore %s", filepath.Base(file))
+		}
+	}
+}
+
+func TestRoutingGroupDelete(t *testing.T) {
+	a, _ := newApp(t)
+	ctx := context.Background()
+	installClient(t, a)
+	if err := a.NodeImport(ctx, "one", "vless://"+nodeUUID+"@one.example:443?type=tcp", true, true, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := a.RoutingGroupAdd(ctx, state.PolicyGroup{Tag: "media", Nodes: []string{"one"}}); err != nil {
+		t.Fatal(err)
+	}
+	for _, rule := range []state.RoutingRule{
+		{Domain: []string{"full:media.example"}, Group: "media"},
+		{Domain: []string{"full:media.example"}, Outbound: "media"},
+	} {
+		if err := a.RoutingRuleAdd(ctx, rule); err != nil {
+			t.Fatal(err)
+		}
+		if err := a.RoutingGroupDel(ctx, "media"); err == nil || !strings.Contains(err.Error(), "referenced by rule 1") {
+			t.Fatalf("referenced group deletion should identify the rule: %v", err)
+		}
+		if err := a.RoutingRuleDel(ctx, 1); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.RoutingGroupDel(ctx, "media"); err != nil {
+		t.Fatal(err)
+	}
+	routing, err := a.RoutingList(ctx)
+	if err != nil || len(routing.Groups) != 0 {
+		t.Fatalf("routing group still exists: %v", err)
 	}
 }

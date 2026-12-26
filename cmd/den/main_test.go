@@ -3,15 +3,21 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/ed25519"
+	"crypto/rand"
 	"crypto/sha256"
+	"crypto/x509"
 	"encoding/json"
+	"encoding/pem"
 	"errors"
 	"fmt"
+	"math/big"
 	"net"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/stuinx/den/internal/app"
 	"github.com/stuinx/den/internal/render"
@@ -160,5 +166,103 @@ func TestCLIPasswdAndWebHelp(t *testing.T) {
 	usage, err := cli(a, "ui", "serve", "--help")
 	if err != nil || !strings.Contains(usage, "-demo") || !strings.Contains(usage, "-listen") {
 		t.Fatal("Web UI serve flags missing")
+	}
+}
+
+func TestCLIReverseProxyAndRoutingGroupDeletion(t *testing.T) {
+	a, _ := cliFixture(t)
+	helpText, err := cli(a, "help")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, command := range []string{"rproxy enable", "fwd0 enable", "fwd1 enable", "group del <tag>"} {
+		if !strings.Contains(helpText, command) {
+			t.Errorf("help missing %s", command)
+		}
+	}
+	series(t, a,
+		[]string{"install", "client", "--lan-iface", "eth0", "--lan-cidr", "192.0.2.1/24"},
+		[]string{"rproxy", "enable", "--server", "[2001:db8::5]:443", "--uuid", cliUUID, "--sni", "relay.example"},
+		[]string{"rproxy", "add", "home", "18443", "127.0.0.1", "18443", "--proto", "tcp,udp", "--tag", "home-proxy"},
+	)
+	body, err := cli(a, "rproxy", "list")
+	var summary app.RproxySummary
+	if err != nil || strings.Contains(body, cliUUID) || json.Unmarshal([]byte(body), &summary) != nil ||
+		!summary.Enabled || summary.ServerHost != "2001:db8::5" || len(summary.Mappings) != 1 ||
+		summary.Mappings[0].Tag != "home-proxy" || summary.Mappings[0].Proto != "tcp,udp" {
+		t.Fatal("rproxy list lost mapping options or exposed credentials")
+	}
+	if _, err := cli(a, "rproxy", "add", "other", "18443", "127.0.0.1", "53", "--proto", "udp"); err == nil {
+		t.Fatal("overlapping mapping port was accepted")
+	}
+	if _, err := cli(a, "rproxy", "enable", "--server", cliUUID, "--uuid", cliUUID); err == nil || strings.Contains(err.Error(), cliUUID) {
+		t.Fatal("invalid endpoint accepted or leaked input")
+	}
+	series(t, a,
+		[]string{"rproxy", "del", "home"}, []string{"rproxy", "disable"},
+		[]string{"node", "add", "one", "host.example", cliUUID, "--transport", "tcp", "--tls=false"},
+		[]string{"routing", "group", "add", "demo", "one"},
+		[]string{"routing", "rule", "add", "--domain", "full:demo.example", "--group", "demo"},
+	)
+	if _, err := cli(a, "routing", "group", "del", "demo"); err == nil || !strings.Contains(err.Error(), "referenced by rule 1") {
+		t.Fatal("CLI did not reject deletion of a referenced group")
+	}
+	series(t, a, []string{"routing", "rule", "del", "1"}, []string{"routing", "group", "del", "demo"})
+}
+
+func TestCLIForwardingEntries(t *testing.T) {
+	a, dir := cliFixture(t)
+	public, private, err := ed25519.GenerateKey(rand.Reader)
+	if err != nil {
+		t.Fatal(err)
+	}
+	tmpl := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"home.example"},
+		NotBefore: time.Now().Add(-time.Hour), NotAfter: time.Now().Add(time.Hour)}
+	der, err := x509.CreateCertificate(rand.Reader, tmpl, tmpl, public, private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyDER, err := x509.MarshalPKCS8PrivateKey(private)
+	if err != nil {
+		t.Fatal(err)
+	}
+	chain, key, archive := dir+"/source.pem", dir+"/source-key.pem", dir+"/source.zip"
+	for path, block := range map[string]*pem.Block{
+		chain: {Type: "CERTIFICATE", Bytes: der},
+		key:   {Type: "PRIVATE KEY", Bytes: keyDER},
+	} {
+		if err := state.WriteAtomic(path, pem.EncodeToMemory(block), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	series(t, a,
+		[]string{"install", "client", "--lan-iface", "eth0", "--lan-cidr", "192.0.2.1/24"},
+		[]string{"cert", "export", "--cert", chain, "--key", key, "--out", archive},
+	)
+	for _, which := range []string{"fwd0", "fwd1"} {
+		t.Run(which, func(t *testing.T) {
+			enable := []string{which, "enable", "--domain", "home.example", "--public-host", "relay.example",
+				"--public-port", "8443", "--path", "/custom", "--cert-zip", archive}
+			if _, err := cli(a, append(enable, "--cert", chain, "--key", key)...); err == nil ||
+				!strings.Contains(err.Error(), "cannot be combined") {
+				t.Fatal("CLI accepted conflicting certificate flags")
+			}
+			series(t, a, enable, []string{which, "user", "add", "guest", cliUUID})
+			body, err := cli(a, which, "user", "list")
+			if err != nil || !strings.Contains(body, "guest") || strings.Contains(body, cliUUID) {
+				t.Fatal("forwarding user list is incomplete or exposed a UUID")
+			}
+			body, err = cli(a, which, "show", "guest")
+			if err != nil || !strings.HasPrefix(body, "vless://"+cliUUID+"@relay.example:8443?") ||
+				!strings.Contains(body, "path=%2Fcustom") || !strings.Contains(body, "Transport: xhttp") {
+				t.Fatal("show did not print the expected XHTTP pairing information")
+			}
+			series(t, a, []string{which, "transport", "tcp"})
+			body, err = cli(a, which, "show", "guest")
+			if err != nil || !strings.Contains(body, "type=tcp") || strings.Contains(body, "path=") {
+				t.Fatal("show did not reflect the TCP transport")
+			}
+			series(t, a, []string{which, "user", "del", "guest"}, []string{which, "disable"})
+		})
 	}
 }

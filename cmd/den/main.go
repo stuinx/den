@@ -48,8 +48,16 @@ State
 Management
   user list|add|del|show
   node list|add|import|use|del|ping|speedtest
-  routing list|group add|rule add|rule del
+  routing list|group add|group del <tag>|rule add|rule del
   forward list|add|del
+  rproxy enable --server <host:port> --uuid <uuid> [--security tls|none] [--sni <domain>]
+  rproxy disable|list|del <name>
+  rproxy add <name> <ext_port> <target_host> <target_port> [--proto tcp|udp|tcp,udp] [--tag <tag>]
+  fwd0 enable --domain <domain> --public-host <host> --public-port <port>
+              [--listen-port 18443] [--transport xhttp|tcp] [--path <path>] [--user <id>] [--uuid <uuid>]
+              [--cert <file> --key <file> | --cert-zip <file.zip>]
+  fwd1 enable <same options as fwd0, default listen port 18444>
+  fwd0|fwd1 disable|transport xhttp|tcp|user list|user add <id> [uuid]|user del <id>|show [id]
   warp enable|disable|status
   adblock enable|disable|allow|unallow|block|unblock|status
   perf status|cn-direct|flowtable|cake
@@ -181,6 +189,10 @@ func runCLI(ctx context.Context, a *app.App, in io.Reader, out io.Writer, isTTY 
 		return routingCommand(ctx, a, out, args[1:])
 	case "forward":
 		return forwardCommand(ctx, a, out, args[1:])
+	case "rproxy":
+		return rproxyCommand(ctx, a, out, args[1:])
+	case "fwd0", "fwd1":
+		return fwdCommand(ctx, a, out, args[0], args[1:])
 	case "ui":
 		return webCommand(ctx, a, in, out, isTTY, args[1:])
 	case "warp", "adblock", "perf", "ipv6", "ddns", "autoupdate":
@@ -649,7 +661,7 @@ func routingCommand(ctx context.Context, a *app.App, out io.Writer, args []strin
 		return printResult(out, a.RoutingList, ctx)
 	}
 	if len(args) < 2 {
-		return errors.New("usage: den routing list|group add|rule add|rule del")
+		return errors.New("usage: den routing list|group add|group del <tag>|rule add|rule del")
 	}
 	switch args[0] + " " + args[1] {
 	case "group add":
@@ -665,6 +677,11 @@ func routingCommand(ctx context.Context, a *app.App, out io.Writer, args []strin
 		}
 		group := state.PolicyGroup{Tag: values[0], Strategy: *strategy, Nodes: append(csv(*nodes), values[1:]...)}
 		return a.RoutingGroupAdd(ctx, group)
+	case "group del":
+		if err := count(args[2:], 1, 1); err != nil {
+			return err
+		}
+		return a.RoutingGroupDel(ctx, args[2])
 	case "rule add":
 		flags := commandFlags(out, "den routing rule add")
 		domain := flags.String("domain", "", "comma-separated domain matchers")
@@ -724,6 +741,154 @@ func forwardCommand(ctx context.Context, a *app.App, out io.Writer, args []strin
 		return a.ForwardDel(ctx, args[1])
 	default:
 		return errors.New("unknown forward operation")
+	}
+}
+
+func rproxyCommand(ctx context.Context, a *app.App, out io.Writer, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: den rproxy enable|disable|list|add|del")
+	}
+	switch args[0] {
+	case "enable":
+		flags := commandFlags(out, "den rproxy enable")
+		server := flags.String("server", "", "server host:port")
+		var req app.RproxyEnableRequest
+		flags.StringVar(&req.UUID, "uuid", "", "pairing UUID")
+		flags.StringVar(&req.Security, "security", "tls", "tls or none")
+		flags.StringVar(&req.SNI, "sni", "", "TLS server name (defaults to server host)")
+		if run, err := parseCommand(flags, args[1:]); !run {
+			return err
+		}
+		host, portText, err := net.SplitHostPort(*server)
+		port, portErr := strconv.Atoi(portText)
+		if err != nil || portErr != nil || host == "" || port < 1 || port > 65535 {
+			return errors.New("--server requires a host and a valid port")
+		}
+		req.ServerHost, req.ServerPort = host, port
+		return a.RproxyEnable(ctx, req)
+	case "disable", "list":
+		if err := count(args[1:], 0, 0); err != nil {
+			return err
+		}
+		if args[0] == "disable" {
+			return a.RproxyDisable(ctx)
+		}
+		return printResult(out, a.RproxyList, ctx)
+	case "add":
+		flags := commandFlags(out, "den rproxy add <name> <ext_port> <target_host> <target_port>")
+		proto := flags.String("proto", "tcp", "tcp, udp, or tcp,udp")
+		tag := flags.String("tag", "", "mapping tag (defaults to name)")
+		values, run, err := splitFlags(flags, args[1:])
+		if !run {
+			return err
+		}
+		if err := count(values, 4, 4); err != nil {
+			return err
+		}
+		extPort, err := strconv.Atoi(values[1])
+		targetPort, targetErr := strconv.Atoi(values[3])
+		if err != nil || targetErr != nil {
+			return errors.New("invalid rproxy mapping port")
+		}
+		return a.RproxyAdd(ctx, values[0], extPort, values[2], targetPort, *proto, *tag)
+	case "del":
+		if err := count(args[1:], 1, 1); err != nil {
+			return err
+		}
+		return a.RproxyDel(ctx, args[1])
+	default:
+		return errors.New("unknown rproxy operation")
+	}
+}
+
+func fwdCommand(ctx context.Context, a *app.App, out io.Writer, which string, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: den " + which + " enable|disable|transport|user|show")
+	}
+	switch args[0] {
+	case "enable":
+		flags := commandFlags(out, "den "+which+" enable")
+		var req app.FwdEnableRequest
+		flags.StringVar(&req.Domain, "domain", "", "TLS domain")
+		flags.StringVar(&req.PublicHost, "public-host", "", "public host for pairing")
+		flags.IntVar(&req.PublicPort, "public-port", 0, "public port for pairing")
+		port := 18443
+		if which == "fwd1" {
+			port = 18444
+		}
+		flags.IntVar(&req.ListenPort, "listen-port", port, "local listener port")
+		flags.StringVar(&req.Transport, "transport", "xhttp", "xhttp or tcp")
+		flags.StringVar(&req.Path, "path", "", "XHTTP path")
+		flags.StringVar(&req.User, "user", "main", "initial user ID")
+		flags.StringVar(&req.UUID, "uuid", "", "initial pairing UUID (generated if omitted)")
+		flags.StringVar(&req.CertPath, "cert", "", "certificate PEM")
+		flags.StringVar(&req.KeyPath, "key", "", "private key PEM")
+		flags.StringVar(&req.ZipPath, "cert-zip", "", "certificate ZIP")
+		if run, err := parseCommand(flags, args[1:]); !run {
+			return err
+		}
+		return a.FwdEnable(ctx, which, req)
+	case "disable":
+		if err := count(args[1:], 0, 0); err != nil {
+			return err
+		}
+		return a.FwdDisable(ctx, which)
+	case "transport":
+		if err := count(args[1:], 1, 1); err != nil {
+			return err
+		}
+		return a.FwdSetTransport(ctx, which, args[1])
+	case "user":
+		return fwdUserCommand(ctx, a, out, which, args[1:])
+	case "show":
+		if err := count(args[1:], 0, 1); err != nil {
+			return err
+		}
+		id := ""
+		if len(args) == 2 {
+			id = args[1]
+		}
+		share, err := a.FwdShow(ctx, which, id)
+		if err != nil {
+			return err
+		}
+		_, err = fmt.Fprintf(out, "%s\nTransport: %s\n", share.Link, share.Transport)
+		return err
+	default:
+		return errors.New("unknown forwarding entry operation")
+	}
+}
+
+func fwdUserCommand(ctx context.Context, a *app.App, out io.Writer, which string, args []string) error {
+	if len(args) == 0 {
+		return errors.New("usage: den " + which + " user list|add <id> [uuid]|del <id>")
+	}
+	switch args[0] {
+	case "list":
+		if err := count(args[1:], 0, 0); err != nil {
+			return err
+		}
+		ids, err := a.FwdUserList(ctx, which)
+		if err != nil {
+			return err
+		}
+		return json.NewEncoder(out).Encode(ids)
+	case "add":
+		if err := count(args[1:], 1, 2); err != nil {
+			return err
+		}
+		uuid := ""
+		if len(args) == 3 {
+			uuid = args[2]
+		}
+		return a.FwdUserAdd(ctx, which, args[1], uuid)
+	case "del":
+		if err := count(args[1:], 1, 1); err != nil {
+			return err
+		}
+		return a.FwdUserDel(ctx, which, args[1])
+	default:
+		return errors.New("unknown forwarding user operation")
 	}
 }
 

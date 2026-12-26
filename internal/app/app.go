@@ -681,6 +681,22 @@ func (a *App) RoutingGroupAdd(ctx context.Context, group state.PolicyGroup) erro
 	})
 }
 
+func (a *App) RoutingGroupDel(ctx context.Context, tag string) error {
+	return a.routingEdit(ctx, func(cfg *state.RoutingConfig) error {
+		i := slices.IndexFunc(cfg.Groups, func(group state.PolicyGroup) bool { return group.Tag == tag })
+		if i < 0 {
+			return errors.New("routing group does not exist")
+		}
+		for j, rule := range cfg.Rules {
+			if rule.Group == tag || rule.Outbound == tag {
+				return fmt.Errorf("routing group is referenced by rule %d", j+1)
+			}
+		}
+		cfg.Groups = slices.Delete(cfg.Groups, i, i+1)
+		return nil
+	})
+}
+
 func (a *App) RoutingRuleAdd(ctx context.Context, rule state.RoutingRule) error {
 	return a.routingEdit(ctx, func(cfg *state.RoutingConfig) error {
 		cfg.Rules = append(cfg.Rules, rule)
