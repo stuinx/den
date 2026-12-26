@@ -581,16 +581,26 @@ func (a *App) NodeDel(ctx context.Context, tag, replacement string) error {
 				cfg.Groups[i].Nodes = unique(members)
 			}
 			for i := range cfg.Rules {
-				if cfg.Rules[i].Outbound == tag {
-					cfg.Rules[i].Outbound = replacement
-				}
-				if cfg.Rules[i].Group == tag {
-					cfg.Rules[i].Group = replacement
-				}
+				replaceRoutingTarget(&cfg.Rules[i].Outbound, &cfg.Rules[i].Group, tag, replacement)
+			}
+			for i := range cfg.Presets {
+				replaceRoutingTarget(&cfg.Presets[i].Outbound, &cfg.Presets[i].Group, tag, replacement)
+			}
+			for i := range cfg.Lan {
+				replaceRoutingTarget(&cfg.Lan[i].Outbound, &cfg.Lan[i].Group, tag, replacement)
 			}
 		}
 		return nil
 	})
+}
+
+func replaceRoutingTarget(outbound, group *string, tag, replacement string) {
+	if *outbound == tag {
+		*outbound = replacement
+	}
+	if *group == tag {
+		*group = replacement
+	}
 }
 
 func unique(values []string) []string {
@@ -652,11 +662,25 @@ func (a *App) RoutingList(ctx context.Context) (*state.RoutingConfig, error) {
 	for i := range cfg.Rules {
 		r := &cfg.Rules[i]
 		r.Outbound, r.Group = redact(r.Outbound), redact(r.Group)
+		for j := range r.Source {
+			r.Source[j] = redact(r.Source[j])
+		}
 		for j := range r.Domain {
 			r.Domain[j] = redact(r.Domain[j])
 		}
 		for j := range r.IP {
 			r.IP[j] = redact(r.IP[j])
+		}
+	}
+	for i := range cfg.Presets {
+		r := &cfg.Presets[i]
+		r.Name, r.Outbound, r.Group = redact(r.Name), redact(r.Outbound), redact(r.Group)
+	}
+	for i := range cfg.Lan {
+		r := &cfg.Lan[i]
+		r.Name, r.Outbound, r.Group = redact(r.Name), redact(r.Outbound), redact(r.Group)
+		for j := range r.Source {
+			r.Source[j] = redact(r.Source[j])
 		}
 	}
 	return cfg, nil
@@ -692,7 +716,75 @@ func (a *App) RoutingGroupDel(ctx context.Context, tag string) error {
 				return fmt.Errorf("routing group is referenced by rule %d", j+1)
 			}
 		}
+		for j, rule := range cfg.Presets {
+			if rule.Group == tag || rule.Outbound == tag {
+				return fmt.Errorf("routing group is referenced by preset %d", j+1)
+			}
+		}
+		for j, rule := range cfg.Lan {
+			if rule.Group == tag || rule.Outbound == tag {
+				return fmt.Errorf("routing group is referenced by LAN rule %d", j+1)
+			}
+		}
 		cfg.Groups = slices.Delete(cfg.Groups, i, i+1)
+		return nil
+	})
+}
+
+func (a *App) RoutingPresetList(ctx context.Context) ([]state.PresetRule, error) {
+	cfg, err := a.RoutingList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append([]state.PresetRule{}, cfg.Presets...), nil
+}
+
+func (a *App) RoutingPresetSet(ctx context.Context, name, outbound, group string) error {
+	return a.routingEdit(ctx, func(cfg *state.RoutingConfig) error {
+		rule := state.PresetRule{Name: name, Outbound: outbound, Group: group}
+		i := slices.IndexFunc(cfg.Presets, func(r state.PresetRule) bool { return r.Name == name })
+		if i < 0 {
+			cfg.Presets = append(cfg.Presets, rule)
+		} else {
+			cfg.Presets[i] = rule
+		}
+		return nil
+	})
+}
+
+func (a *App) RoutingPresetDel(ctx context.Context, name string) error {
+	return a.routingEdit(ctx, func(cfg *state.RoutingConfig) error {
+		i := slices.IndexFunc(cfg.Presets, func(r state.PresetRule) bool { return r.Name == name })
+		if i < 0 {
+			return errors.New("routing preset is not configured")
+		}
+		cfg.Presets = slices.Delete(cfg.Presets, i, i+1)
+		return nil
+	})
+}
+
+func (a *App) RoutingLanList(ctx context.Context) ([]state.LanRule, error) {
+	cfg, err := a.RoutingList(ctx)
+	if err != nil {
+		return nil, err
+	}
+	return append([]state.LanRule{}, cfg.Lan...), nil
+}
+
+func (a *App) RoutingLanAdd(ctx context.Context, name string, sources []string, outbound, group string) error {
+	return a.routingEdit(ctx, func(cfg *state.RoutingConfig) error {
+		cfg.Lan = append(cfg.Lan, state.LanRule{Name: name, Source: sources, Outbound: outbound, Group: group})
+		return nil
+	})
+}
+
+func (a *App) RoutingLanDel(ctx context.Context, name string) error {
+	return a.routingEdit(ctx, func(cfg *state.RoutingConfig) error {
+		i := slices.IndexFunc(cfg.Lan, func(r state.LanRule) bool { return r.Name == name })
+		if i < 0 {
+			return errors.New("routing LAN rule does not exist")
+		}
+		cfg.Lan = slices.Delete(cfg.Lan, i, i+1)
 		return nil
 	})
 }

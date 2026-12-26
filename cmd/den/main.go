@@ -48,7 +48,10 @@ State
 Management
   user list|add|del|show
   node list|add|import|use|del|ping|speedtest
-  routing list|group add|group del <tag>|rule add|rule del
+  routing list|group add|group del <tag>|rule del
+  routing preset list|set <name> (-outbound <tag> | -group <tag>)|del <name>
+  routing lan list|add <name> -source <ip_or_cidr,...> (-outbound <tag> | -group <tag>)|del <name>
+  routing rule add [-source <ip_or_cidr,...>] [-domain <...>] [-ip <...>] (-outbound <tag> | -group <tag>)
   forward list|add|del
   rproxy enable --server <host:port> --uuid <uuid> [--security tls|none] [--sni <domain>]
   rproxy disable|list|del <name>
@@ -661,7 +664,7 @@ func routingCommand(ctx context.Context, a *app.App, out io.Writer, args []strin
 		return printResult(out, a.RoutingList, ctx)
 	}
 	if len(args) < 2 {
-		return errors.New("usage: den routing list|group add|group del <tag>|rule add|rule del")
+		return errors.New("usage: den routing list|group|preset|lan|rule")
 	}
 	switch args[0] + " " + args[1] {
 	case "group add":
@@ -682,8 +685,44 @@ func routingCommand(ctx context.Context, a *app.App, out io.Writer, args []strin
 			return err
 		}
 		return a.RoutingGroupDel(ctx, args[2])
+	case "preset list", "lan list":
+		if err := count(args[2:], 0, 0); err != nil {
+			return err
+		}
+		if args[0] == "preset" {
+			return printResult(out, a.RoutingPresetList, ctx)
+		}
+		return printResult(out, a.RoutingLanList, ctx)
+	case "preset del", "lan del":
+		if err := count(args[2:], 1, 1); err != nil {
+			return err
+		}
+		if args[0] == "preset" {
+			return a.RoutingPresetDel(ctx, args[2])
+		}
+		return a.RoutingLanDel(ctx, args[2])
+	case "preset set", "lan add":
+		flags := commandFlags(out, "den routing "+args[0]+" "+args[1]+" <name>")
+		outbound := flags.String("outbound", "", "outbound tag")
+		group := flags.String("group", "", "policy group tag")
+		var source string
+		if args[0] == "lan" {
+			flags.StringVar(&source, "source", "", "comma-separated source IPs or CIDRs")
+		}
+		values, run, err := splitFlags(flags, args[2:])
+		if !run {
+			return err
+		}
+		if err := count(values, 1, 1); err != nil {
+			return err
+		}
+		if args[0] == "preset" {
+			return a.RoutingPresetSet(ctx, values[0], *outbound, *group)
+		}
+		return a.RoutingLanAdd(ctx, values[0], csv(source), *outbound, *group)
 	case "rule add":
 		flags := commandFlags(out, "den routing rule add")
+		source := flags.String("source", "", "comma-separated source IPs or CIDRs")
 		domain := flags.String("domain", "", "comma-separated domain matchers")
 		ip := flags.String("ip", "", "comma-separated IP matchers")
 		outbound := flags.String("outbound", "", "outbound tag")
@@ -691,7 +730,7 @@ func routingCommand(ctx context.Context, a *app.App, out io.Writer, args []strin
 		if run, err := parseCommand(flags, args[2:]); !run {
 			return err
 		}
-		return a.RoutingRuleAdd(ctx, state.RoutingRule{Domain: csv(*domain), IP: csv(*ip), Outbound: *outbound, Group: *group})
+		return a.RoutingRuleAdd(ctx, state.RoutingRule{Source: csv(*source), Domain: csv(*domain), IP: csv(*ip), Outbound: *outbound, Group: *group})
 	case "rule del":
 		if err := count(args[2:], 1, 1); err != nil {
 			return err

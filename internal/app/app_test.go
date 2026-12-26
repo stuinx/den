@@ -167,6 +167,7 @@ func writeAssets(t *testing.T, dir string, alternate bool) {
 	}}
 	siteList := rules.GeoSiteList{Entries: []rules.GeoSite{
 		{CountryCode: "CN", Domains: []rules.Domain{{Type: rules.RootDomain, Value: "cn.example"}}},
+		{CountryCode: "CATEGORY-ADS-ALL", Domains: []rules.Domain{{Type: rules.RootDomain, Value: "ads.example"}}},
 		{CountryCode: "AI", Domains: []rules.Domain{{Type: rules.RootDomain, Value: "ai.example"}}},
 	}}
 	data := rules.EncodeGeoIPList(ipList)
@@ -708,5 +709,73 @@ func TestRoutingGroupDelete(t *testing.T) {
 	routing, err := a.RoutingList(ctx)
 	if err != nil || len(routing.Groups) != 0 {
 		t.Fatalf("routing group still exists: %v", err)
+	}
+}
+
+func TestLayeredRoutingManagement(t *testing.T) {
+	a, _ := newApp(t)
+	ctx := context.Background()
+	writeAssets(t, a.Opts.RulesDir, false)
+	installClient(t, a)
+	for _, edit := range []func() error{
+		func() error { return a.RoutingGroupAdd(ctx, state.PolicyGroup{Tag: "media"}) },
+		func() error { return a.RoutingPresetSet(ctx, "ads", "", "media") },
+		func() error { return a.RoutingLanAdd(ctx, "office", []string{"192.168.4.22"}, "media", "") },
+		func() error {
+			return a.RoutingRuleAdd(ctx, state.RoutingRule{Source: []string{"2001:db8::/64"}, Group: "media"})
+		},
+	} {
+		if err := edit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	presets, err := a.RoutingPresetList(ctx)
+	if err != nil || len(presets) != 1 || presets[0].Name != "ads" || presets[0].Group != "media" {
+		t.Fatalf("incorrect preset list: %v", err)
+	}
+	lan, err := a.RoutingLanList(ctx)
+	if err != nil || len(lan) != 1 || len(lan[0].Source) != 1 || lan[0].Source[0] != "192.168.4.22" {
+		t.Fatalf("incorrect LAN list: %v", err)
+	}
+	cfg, err := a.RoutingList(ctx)
+	if err != nil || len(cfg.Rules) != 1 || len(cfg.Rules[0].Source) != 1 || cfg.Rules[0].Source[0] != "2001:db8::/64" {
+		t.Fatalf("incorrect source-only rule: %v", err)
+	}
+	if !bytes.Contains(read(t, filepath.Join(a.Opts.RulesDir, "lite-manifest.json")), []byte("category-ads-all")) {
+		t.Fatal("preset tag was not built into lite assets")
+	}
+	for _, tc := range []struct {
+		want string
+		edit func() error
+	}{
+		{"rule 1", func() error { return a.RoutingRuleDel(ctx, 1) }},
+		{"preset 1", func() error { return a.RoutingPresetSet(ctx, "ads", "block", "") }},
+		{"LAN rule 1", func() error { return a.RoutingLanDel(ctx, "office") }},
+	} {
+		err := a.RoutingGroupDel(ctx, "media")
+		if err == nil || !strings.Contains(err.Error(), tc.want) {
+			t.Fatalf("expected reference to %s: %v", tc.want, err)
+		}
+		if err := tc.edit(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := a.RoutingGroupDel(ctx, "media"); err != nil {
+		t.Fatal(err)
+	}
+	presets, err = a.RoutingPresetList(ctx)
+	if err != nil || len(presets) != 1 || presets[0].Outbound != "block" || presets[0].Group != "" {
+		t.Fatalf("preset set did not update the existing entry: %v", err)
+	}
+	if err := a.RoutingPresetDel(ctx, "ads"); err != nil {
+		t.Fatal(err)
+	}
+	lan, err = a.RoutingLanList(ctx)
+	if err != nil || len(lan) != 0 {
+		t.Fatalf("LAN deletion did not persist: %v", err)
+	}
+	presets, err = a.RoutingPresetList(ctx)
+	if err != nil || len(presets) != 0 {
+		t.Fatalf("preset deletion did not persist: %v", err)
 	}
 }

@@ -227,3 +227,47 @@ func TestExtractRequiredTags(t *testing.T) {
 		t.Fatalf("default tags = %v, %v", ip, site)
 	}
 }
+
+func TestPresetCatalogAndLiteCompilation(t *testing.T) {
+	f := fixtureRules(t)
+	all := Presets()
+	wantNames := []string{"ai", "netflix", "disney", "youtube", "tiktok", "spotify", "telegram", "twitter", "google", "apple", "microsoft", "github", "ads"}
+	if len(all) != len(wantNames) {
+		t.Fatalf("catalog has %d presets, want %d", len(all), len(wantNames))
+	}
+	st := &state.State{SchemaVersion: 2, Role: "client", Client: &state.ClientConfig{
+		LanInterface: "eth0", LanCIDR: "192.0.2.1/24", Routing: &state.RoutingConfig{},
+	}}
+	for i, name := range wantNames {
+		preset, ok := LookupPreset(name)
+		if !ok || !reflect.DeepEqual(preset, all[i]) {
+			t.Fatalf("bad catalog entry: %s", name)
+		}
+		st.Client.Routing.Presets = append(st.Client.Routing.Presets, state.PresetRule{Name: name, Outbound: "proxy"})
+	}
+	if err := st.Validate(); err != nil {
+		t.Fatalf("state and catalog disagree: %v", err)
+	}
+	all[0].Domain[0] = "invalid"
+	ai, _ := LookupPreset("ai")
+	if !slices.Equal(ai.Domain, []string{"geosite:openai", "geosite:anthropic", "geosite:google-gemini"}) {
+		t.Fatal("AI matchers are incorrect or catalog is mutable")
+	}
+	st.Client.Routing.Presets = st.Client.Routing.Presets[:2]
+	st.Client.Routing.Rules = []state.RoutingRule{{Domain: []string{"geosite:streaming", "geosite:netflix"}, Outbound: "block"}}
+	f.ipList.Entries = append(f.ipList.Entries, GeoIP{CountryCode: "NETFLIX", CIDRs: []CIDR{cidrFor("198.51.100.0/24")}})
+	f.writeIP(t, EncodeGeoIPList(f.ipList))
+	for _, tag := range []string{"NETFLIX", "OPENAI", "ANTHROPIC", "GOOGLE-GEMINI"} {
+		f.siteList.Entries = append(f.siteList.Entries, GeoSite{CountryCode: tag, Domains: []Domain{{Value: "test.example"}}})
+	}
+	writeRulesFile(t, f.geosite, EncodeGeoSiteList(f.siteList))
+	ip, site := ExtractRequiredTags(st)
+	if !slices.Equal(ip, []string{"cn", "netflix", "private"}) ||
+		!slices.Equal(site, []string{"anthropic", "cn", "google-gemini", "netflix", "openai", "streaming"}) {
+		t.Fatalf("wrong extracted tags: %v %v", ip, site)
+	}
+	manifest, err := CompileLiteGeo(f.geoip, f.geosite, ip, site, f.outDir)
+	if err != nil || !slices.Equal(manifest.GeoIPTags, ip) || !slices.Equal(manifest.GeoSiteTags, site) {
+		t.Fatalf("preset lite compilation failed: %v", err)
+	}
+}

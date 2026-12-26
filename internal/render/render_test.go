@@ -295,3 +295,86 @@ func TestRproxyVLESSReverse(t *testing.T) {
 		})
 	}
 }
+
+func TestLayeredRoutingOrderAndCNDirectExceptions(t *testing.T) {
+	st := clientFixture()
+	st.IPv6 = true
+	c := st.Client
+	c.PrimaryTag = "main"
+	c.Nodes = []state.NodeConfig{{Tag: "main", Domain: "relay.example", Port: 443, UUID: uuid, Transport: "tcp"}}
+	c.RproxyC = &state.RproxyConfig{Enabled: true, ServerHost: "relay.example", ServerPort: 443, UUID: uuid}
+	c.Fwd0 = &state.FwdConfig{Enabled: true, Users: []state.User{{ID: "main", UUID: uuid}}}
+	c.Perf = &state.PerfConfig{CNDirect: true}
+	c.Routing = &state.RoutingConfig{
+		Rules: []state.RoutingRule{
+			{Source: []string{"192.168.1.12", "2001:db8:1::8/64"}, Domain: []string{"full:test.example"}, IP: []string{"203.0.113.0/24"}, Outbound: "block"},
+			{Source: []string{"192.168.1.13"}, Outbound: "direct"},
+		},
+		Presets: []state.PresetRule{{Name: "netflix", Outbound: "proxy"}},
+		Lan: []state.LanRule{
+			{Name: "media", Source: []string{"192.168.1.14", "192.168.1.128/25", "2001:db8:2::8"}, Outbound: "main"},
+			{Name: "work", Source: []string{"192.168.1.15"}, Outbound: "direct"},
+		},
+	}
+	cache := []byte("# sha256=" + strings.Repeat("a", 64) + " ipv6=true\n" +
+		"set cn4 { type ipv4_addr; flags interval; elements = { 192.0.2.0/24 }; }\n" +
+		"set cn6 { type ipv6_addr; flags interval; elements = { 2001:db8::/32 }; }\n")
+	files, err := RenderClient(st, cache, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	targets := targetMap(t, files)
+	var cfg struct {
+		Routing struct{ Rules []map[string]any }
+	}
+	if err := json.Unmarshal(targets["xray-client.json"].Content, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	got := cfg.Routing.Rules
+	want := []map[string]any{
+		{"inboundTag": []any{"bridge"}, "outboundTag": "block"},
+		{"inboundTag": []any{"socks-dns"}},
+		{"inboundTag": []any{"fwd0"}},
+		{"source": []any{"192.168.1.12", "2001:db8:1::8/64"}, "domain": []any{"full:test.example"}, "ip": []any{"203.0.113.0/24"}, "outboundTag": "block"},
+		{"source": []any{"192.168.1.13"}, "network": "tcp,udp", "outboundTag": "direct"},
+		{"domain": []any{"ext:geosite-lite.dat:netflix"}, "outboundTag": "den-node-0-main"},
+		{"ip": []any{"ext:geoip-lite.dat:netflix"}, "outboundTag": "den-node-0-main"},
+		{"source": []any{"192.168.1.14", "192.168.1.128/25", "2001:db8:2::8"}, "ip": []any{"ext:geoip-lite.dat:private"}, "outboundTag": "direct"},
+		{"source": []any{"192.168.1.14", "192.168.1.128/25", "2001:db8:2::8"}, "network": "tcp,udp", "outboundTag": "den-node-0-main"},
+		{"source": []any{"192.168.1.15"}, "network": "tcp,udp", "outboundTag": "direct"},
+		{"ip": []any{"ext:geoip-lite.dat:private"}, "outboundTag": "direct"},
+		{"domain": []any{"ext:geosite-lite.dat:cn"}, "outboundTag": "direct"},
+		{"ip": []any{"ext:geoip-lite.dat:cn"}, "outboundTag": "direct"},
+		{"network": "tcp,udp", "outboundTag": "den-node-0-main"},
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d routes, want %d", len(got), len(want))
+	}
+	for i, route := range want {
+		for key, value := range route {
+			if !reflect.DeepEqual(got[i][key], value) {
+				t.Errorf("rule %d field %s = %v, want %v", i, key, got[i][key], value)
+			}
+		}
+	}
+	nft := string(targets["nft-den.conf"].Content)
+	for _, family := range []struct {
+		name, cn, proxy string
+		sources         []string
+	}{
+		{"ip", "cn4", ":12345", []string{"192.168.1.12", "192.168.1.14", "192.168.1.128/25"}},
+		{"ip6", "cn6", "[::1]:12345", []string{"2001:db8:1::/64", "2001:db8:2::8"}},
+	} {
+		bypass := strings.Index(nft, family.name+" daddr @"+family.cn+" return")
+		for _, source := range family.sources {
+			line := family.name + " saddr " + source + " " + family.name + " daddr @" + family.cn +
+				" meta l4proto { tcp, udp } tproxy " + family.name + " to " + family.proxy + " meta mark set 0x1 accept"
+			if i := strings.Index(nft, line); i < 0 || i >= bypass {
+				t.Errorf("missing source exception before CN bypass: %s", source)
+			}
+		}
+	}
+	if strings.Contains(nft, "ip saddr 192.168.1.13 ") || strings.Contains(nft, "ip saddr 192.168.1.15 ") {
+		t.Fatal("direct sources should not bypass CN direct")
+	}
+}

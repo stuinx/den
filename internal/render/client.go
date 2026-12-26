@@ -14,6 +14,7 @@ import (
 	"strings"
 	"syscall"
 
+	"github.com/stuinx/den/internal/rules"
 	"github.com/stuinx/den/internal/state"
 	"github.com/stuinx/den/internal/txn"
 )
@@ -147,6 +148,12 @@ func clientXray(st *state.State, opts Options, dnsAddr netip.Addr) (object, erro
 	for tag, actual := range tags {
 		destinations[tag] = destination{"outboundTag", actual}
 	}
+	routingTarget := func(outbound, group string) destination {
+		if outbound != "" {
+			return destinations[outbound]
+		}
+		return destinations[group]
+	}
 	if c.Routing != nil {
 		for i, group := range c.Routing.Groups {
 			var selected []string
@@ -205,12 +212,11 @@ func clientXray(st *state.State, opts Options, dnsAddr netip.Addr) (object, erro
 	}
 	if c.Routing != nil {
 		for _, rule := range c.Routing.Rules {
-			tag := rule.Outbound
-			if tag == "" {
-				tag = rule.Group
-			}
-			target := destinations[tag]
+			target := routingTarget(rule.Outbound, rule.Group)
 			entry := object{"type": "field", target.field: target.tag}
+			if len(rule.Source) > 0 {
+				entry["source"] = rule.Source
+			}
 			for _, match := range []struct {
 				field  string
 				values []string
@@ -240,6 +246,27 @@ func clientXray(st *state.State, opts Options, dnsAddr netip.Addr) (object, erro
 				entry["network"] = "tcp,udp"
 			}
 			routes = append(routes, entry)
+		}
+		for _, rule := range c.Routing.Presets {
+			if opts.WithoutGeoAssets {
+				return nil, errors.New("routing presets require lite geo assets")
+			}
+			preset, _ := rules.LookupPreset(rule.Name) // Validated by RenderClient.
+			target := routingTarget(rule.Outbound, rule.Group)
+			// Xray combines fields with AND, so match preset domains and IPs independently.
+			if len(preset.Domain) > 0 {
+				routes = append(routes, object{"type": "field", "domain": liteMatches(preset.Domain, false), target.field: target.tag})
+			}
+			if len(preset.IP) > 0 {
+				routes = append(routes, object{"type": "field", "ip": liteMatches(preset.IP, true), target.field: target.tag})
+			}
+		}
+		for _, rule := range c.Routing.Lan {
+			target := routingTarget(rule.Outbound, rule.Group)
+			if target.tag != "direct" {
+				routes = append(routes, object{"type": "field", "source": rule.Source, "ip": privateIPs, "outboundTag": "direct"})
+			}
+			routes = append(routes, object{"type": "field", "source": rule.Source, "network": "tcp,udp", target.field: target.tag})
 		}
 	}
 	routes = append(routes, object{"type": "field", "ip": privateIPs, "outboundTag": "direct"})
@@ -683,13 +710,23 @@ func clientNFT(st *state.State, cache []byte, lan netip.Prefix, dns netip.Addr, 
 	if wgIf != "" && wgNet.Addr().Is4() {
 		fmt.Fprintf(&out, "        ip daddr %s return\n", wgNet)
 	}
+	var forced4, forced6 []string
+	if perf.CNDirect && c.Routing != nil {
+		forced4, forced6 = cnDirectExceptions(c.Routing)
+	}
 	if perf.CNDirect {
+		for _, source := range forced4 {
+			fmt.Fprintf(&out, "        ip saddr %s ip daddr @cn4 meta l4proto { tcp, udp } tproxy ip to :%d meta mark set 0x1 accept\n", source, tproxyPort)
+		}
 		out.WriteString("        ip daddr @cn4 return\n")
 	}
 	fmt.Fprintf(&out, "        meta l4proto { tcp, udp } tproxy ip to :%d meta mark set 0x1 accept\n    }\n", tproxyPort)
 	if st.IPv6 {
 		fmt.Fprintf(&out, "    chain tproxy6 {\n        ip6 daddr %s return\n", reserved6)
 		if perf.CNDirect {
+			for _, source := range forced6 {
+				fmt.Fprintf(&out, "        ip6 saddr %s ip6 daddr @cn6 meta l4proto { tcp, udp } tproxy ip6 to [::1]:%d meta mark set 0x1 accept\n", source, tproxyPort)
+			}
 			out.WriteString("        ip6 daddr @cn6 return\n")
 		}
 		fmt.Fprintf(&out, "        meta l4proto { tcp, udp } tproxy ip6 to [::1]:%d meta mark set 0x1 accept\n    }\n", tproxyPort)
@@ -734,6 +771,43 @@ func clientNFT(st *state.State, cache []byte, lan netip.Prefix, dns netip.Addr, 
 	}
 	out.WriteString("}\n")
 	return out.String(), nil
+}
+
+func cnDirectExceptions(cfg *state.RoutingConfig) (ipv4, ipv6 []string) {
+	seen := make(map[netip.Prefix]bool)
+	add := func(outbound, group string, sources []string) {
+		if outbound == "direct" || group == "direct" {
+			return
+		}
+		for _, source := range sources {
+			prefix, err := netip.ParsePrefix(source)
+			if err != nil {
+				addr := netip.MustParseAddr(source) // State validation guarantees an IP or CIDR.
+				prefix = netip.PrefixFrom(addr, addr.BitLen())
+			}
+			prefix = prefix.Masked()
+			if seen[prefix] {
+				continue
+			}
+			seen[prefix] = true
+			value := prefix.String()
+			if prefix.Bits() == prefix.Addr().BitLen() {
+				value = prefix.Addr().String()
+			}
+			if prefix.Addr().Is4() {
+				ipv4 = append(ipv4, value)
+			} else {
+				ipv6 = append(ipv6, value)
+			}
+		}
+	}
+	for _, rule := range cfg.Rules {
+		add(rule.Outbound, rule.Group, rule.Source)
+	}
+	for _, rule := range cfg.Lan {
+		add(rule.Outbound, rule.Group, rule.Source)
+	}
+	return ipv4, ipv6
 }
 
 func writeCNSet(out *strings.Builder, name, addrType, values string) {

@@ -115,30 +115,45 @@ func TestCLIHelpCompatibilityAndStatus(t *testing.T) {
 
 func TestCLINodesRulesAndSpeedtest(t *testing.T) {
 	a, dir := cliFixture(t)
+	a.Opts.RulesDir = dir
 	ip := rules.EncodeGeoIPList(rules.GeoIPList{Entries: []rules.GeoIP{
 		{CountryCode: "CN", CIDRs: []rules.CIDR{{IP: []byte{192, 0, 2, 0}, Prefix: 24}}},
 		{CountryCode: "PRIVATE", CIDRs: []rules.CIDR{{IP: []byte{10, 0, 0, 0}, Prefix: 8}}},
 	}})
 	site := rules.EncodeGeoSiteList(rules.GeoSiteList{Entries: []rules.GeoSite{
+		{CountryCode: "CATEGORY-ADS-ALL", Domains: []rules.Domain{{Type: rules.RootDomain, Value: "ads.example"}}},
 		{CountryCode: "CN", Domains: []rules.Domain{{Type: rules.RootDomain, Value: "cn.example"}}},
 	}})
 	for name, data := range map[string][]byte{"geoip.dat": ip, "geosite.dat": site,
-		"manifest.json": []byte(fmt.Sprintf(`{"geoipSha256":"%x"}`, sha256.Sum256(ip)))} {
+		"rules-manifest.json": []byte(fmt.Sprintf(`{"geoipSha256":"%x"}`, sha256.Sum256(ip)))} {
 		if err := state.WriteAtomic(filepath.Join(dir, name), data, 0644); err != nil {
 			t.Fatal(err)
 		}
 	}
 	series(t, a, []string{"rules", "compile", "--geoip", dir + "/geoip.dat", "--geosite", dir + "/geosite.dat",
-		"--manifest", dir + "/manifest.json", "--out-dir", dir + "/rules-out"},
+		"--manifest", dir + "/rules-manifest.json", "--out-dir", dir + "/rules-out"},
 		[]string{"install", "client", "--lan-iface", "eth0", "--lan-cidr", "192.0.2.1/24"},
 		[]string{"node", "add", "one", "host.example", cliUUID, "--transport", "tcp", "--tls=false"},
 		[]string{"node", "import", "two", "vless://" + cliUUID + "@two.example:443?security=tls&type=xhttp&path=%2Fx", "--no-doh"},
 		[]string{"node", "use", "one"}, []string{"node", "list"},
 		[]string{"routing", "group", "add", "demo", "one", "two"},
-		[]string{"routing", "rule", "add", "--domain", "full:demo.example", "--group", "demo"},
+		[]string{"routing", "rule", "add", "-source", "192.0.2.55", "--group", "demo"},
+		[]string{"routing", "preset", "set", "ads", "-outbound", "block"},
+		[]string{"routing", "lan", "add", "office", "-source", "192.0.2.4,2001:db8::/64", "-group", "demo"},
 		[]string{"routing", "list"}, []string{"routing", "rule", "del", "1"},
 		[]string{"adblock", "enable"}, []string{"adblock", "allow", "demo.example"},
 		[]string{"perf", "cake", "on", "--bandwidth", "100mbit"})
+	for _, tc := range []struct{ command, want string }{{"preset", "ads"}, {"lan", "office"}} {
+		body, err := cli(a, "routing", tc.command, "list")
+		if err != nil || !strings.Contains(body, tc.want) {
+			t.Fatalf("missing configured %s: %v", tc.command, err)
+		}
+	}
+	if _, err := cli(a, "routing", "group", "del", "demo"); err == nil || !strings.Contains(err.Error(), "LAN rule") {
+		t.Fatalf("LAN reference did not protect group: %v", err)
+	}
+	series(t, a, []string{"routing", "lan", "del", "office"}, []string{"routing", "preset", "del", "ads"},
+		[]string{"routing", "group", "del", "demo"})
 	text, err := cli(a, "node", "speedtest")
 	if err != nil || strings.Count(text, "TCP failed") != 2 || strings.Contains(text, cliUUID) {
 		t.Fatal("speedtest results are missing or include sensitive error detail")

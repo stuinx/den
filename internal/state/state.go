@@ -108,8 +108,10 @@ type NodeConfig struct {
 }
 
 type RoutingConfig struct {
-	Groups []PolicyGroup `json:"groups,omitempty"`
-	Rules  []RoutingRule `json:"rules,omitempty"`
+	Groups  []PolicyGroup `json:"groups,omitempty"`
+	Rules   []RoutingRule `json:"rules,omitempty"`
+	Presets []PresetRule  `json:"presets,omitempty"`
+	Lan     []LanRule     `json:"lan,omitempty"`
 }
 
 type PolicyGroup struct {
@@ -118,7 +120,21 @@ type PolicyGroup struct {
 	Nodes    []string `json:"nodes,omitempty"`
 }
 
+type PresetRule struct {
+	Name     string `json:"name"`
+	Outbound string `json:"outbound,omitempty"`
+	Group    string `json:"group,omitempty"`
+}
+
+type LanRule struct {
+	Name     string   `json:"name"`
+	Source   []string `json:"source"`
+	Outbound string   `json:"outbound,omitempty"`
+	Group    string   `json:"group,omitempty"`
+}
+
 type RoutingRule struct {
+	Source   []string `json:"source,omitempty"`
 	Domain   []string `json:"domain,omitempty"`
 	IP       []string `json:"ip,omitempty"`
 	Outbound string   `json:"outbound,omitempty"`
@@ -736,13 +752,57 @@ func (c *ClientConfig) validateRouting() error {
 		}
 		groups[group.Tag], outbounds[group.Tag] = true, true
 	}
-	for i, rule := range c.Routing.Rules {
-		field := fmt.Sprintf("client.routing.rules[%d]", i)
-		if (rule.Outbound == "") == (rule.Group == "") {
+	validateTarget := func(field, outbound, group string) error {
+		if (outbound == "") == (group == "") {
 			return fmt.Errorf("%s must specify exactly one outbound or group", field)
 		}
-		if (rule.Outbound != "" && !outbounds[rule.Outbound]) || (rule.Group != "" && !outbounds[rule.Group]) {
+		if (outbound != "" && !outbounds[outbound]) || (group != "" && !outbounds[group]) {
 			return fmt.Errorf("%s references an unknown outbound or group", field)
+		}
+		return nil
+	}
+	presets := make(map[string]bool)
+	for i, rule := range c.Routing.Presets {
+		field := fmt.Sprintf("client.routing.presets[%d]", i)
+		// Keep these names aligned with the built-in rules catalog.
+		switch rule.Name {
+		case "ai", "netflix", "disney", "youtube", "tiktok", "spotify", "telegram",
+			"twitter", "google", "apple", "microsoft", "github", "ads":
+		default:
+			return fmt.Errorf("%s.name is not a known preset", field)
+		}
+		if presets[rule.Name] {
+			return fmt.Errorf("%s.name must be unique", field)
+		}
+		presets[rule.Name] = true
+		if err := validateTarget(field, rule.Outbound, rule.Group); err != nil {
+			return err
+		}
+	}
+	lan := make(map[string]bool)
+	for i, rule := range c.Routing.Lan {
+		field := fmt.Sprintf("client.routing.lan[%d]", i)
+		if !tagPattern.MatchString(rule.Name) || lan[rule.Name] {
+			return fmt.Errorf("%s.name must be valid and unique", field)
+		}
+		lan[rule.Name] = true
+		if len(rule.Source) == 0 {
+			return fmt.Errorf("%s.source must contain at least one IP or CIDR", field)
+		}
+		if err := validateRoutingSources(field, rule.Source); err != nil {
+			return err
+		}
+		if err := validateTarget(field, rule.Outbound, rule.Group); err != nil {
+			return err
+		}
+	}
+	for i, rule := range c.Routing.Rules {
+		field := fmt.Sprintf("client.routing.rules[%d]", i)
+		if err := validateTarget(field, rule.Outbound, rule.Group); err != nil {
+			return err
+		}
+		if err := validateRoutingSources(field, rule.Source); err != nil {
+			return err
 		}
 		for _, ip := range rule.IP {
 			if strings.HasPrefix(ip, "geoip:") || strings.HasPrefix(ip, "ext:") {
@@ -754,6 +814,15 @@ func (c *ClientConfig) validateRouting() error {
 			if err := validateCIDRs(field+".ip", []string{ip}); err != nil {
 				return err
 			}
+		}
+	}
+	return nil
+}
+
+func validateRoutingSources(field string, sources []string) error {
+	for i, source := range sources {
+		if _, err := netip.ParsePrefix(source); err != nil && !validIP(source) {
+			return fmt.Errorf("%s.source[%d] must be an IP or CIDR", field, i)
 		}
 	}
 	return nil

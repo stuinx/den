@@ -173,3 +173,36 @@ func TestRedact(t *testing.T) {
 		t.Fatal("Redact mutated source state or shared nested slices")
 	}
 }
+
+func TestValidateLayeredRouting(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		edit func(*RoutingConfig)
+	}{
+		{"valid", nil},
+		{"unknown preset", func(c *RoutingConfig) { c.Presets[0].Name = "other" }},
+		{"duplicate preset", func(c *RoutingConfig) { c.Presets = append(c.Presets, c.Presets[0]) }},
+		{"two targets", func(c *RoutingConfig) { c.Presets[0].Outbound = "direct" }},
+		{"missing target", func(c *RoutingConfig) { c.Lan[0].Outbound = "" }},
+		{"unknown target", func(c *RoutingConfig) { c.Lan[0].Outbound = "missing" }},
+		{"duplicate LAN name", func(c *RoutingConfig) { c.Lan = append(c.Lan, c.Lan[0]) }},
+		{"invalid LAN name", func(c *RoutingConfig) { c.Lan[0].Name = "bad name" }},
+		{"empty LAN source", func(c *RoutingConfig) { c.Lan[0].Source = nil }},
+		{"invalid LAN source", func(c *RoutingConfig) { c.Lan[0].Source = []string{"fe80::1%eth0"} }},
+		{"invalid custom source", func(c *RoutingConfig) { c.Rules[0].Source = []string{"192.0.2.1/33"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			st := clientState()
+			cfg := st.Client.Routing
+			cfg.Presets = []PresetRule{{Name: "netflix", Group: "ai"}}
+			cfg.Lan = []LanRule{{Name: "office", Source: []string{"192.0.2.10", "2001:db8::/64"}, Outbound: "main"}}
+			cfg.Rules[0].Source = []string{"192.0.2.0/24", "2001:db8::1"}
+			if tc.edit != nil {
+				tc.edit(cfg)
+			}
+			if err := st.Validate(); (err != nil) != (tc.edit != nil) {
+				t.Fatalf("unexpected validation result: %v", err)
+			}
+		})
+	}
+}

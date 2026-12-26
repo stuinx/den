@@ -268,7 +268,15 @@ var standardTag = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 func ExtractRequiredTags(st *state.State) (geoipTags, geositeTags []string) {
 	if st != nil && st.Client != nil && st.Client.Routing != nil {
-		for _, rule := range st.Client.Routing.Rules {
+		cfg := st.Client.Routing
+		matches := make([]state.RoutingRule, 0, len(cfg.Rules)+len(cfg.Presets))
+		matches = append(matches, cfg.Rules...)
+		for _, rule := range cfg.Presets {
+			if preset, ok := LookupPreset(rule.Name); ok {
+				matches = append(matches, state.RoutingRule{Domain: preset.Domain, IP: preset.IP})
+			}
+		}
+		for _, rule := range matches {
 			for _, source := range []struct {
 				values []string
 				isIP   bool
