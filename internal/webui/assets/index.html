@@ -1,0 +1,57 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="color-scheme" content="light">
+  <title>den 管理界面</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <a class="skip" href="#main">跳至主内容</a>
+  <header class="topbar">
+    <div class="top-inner">
+      <div class="identity">
+        <span class="brand">den</span><span id="role" class="role-label" hidden></span>
+      </div>
+      <nav id="navigation" aria-label="主导航" hidden>
+        <button type="button" data-page="overview" aria-current="page">状态总览</button>
+        <button type="button" data-page="routing">节点与分流</button>
+        <button type="button" data-page="dns">DNS 与去广告</button>
+        <button type="button" data-page="access">回家与穿透</button>
+        <button type="button" data-page="network">网络与性能</button>
+        <button type="button" data-page="system">证书与系统</button>
+      </nav>
+      <button type="button" id="logout" class="logout" hidden>退出登录</button>
+    </div>
+  </header>
+  <main id="main">
+    <section id="login" class="login-box panel" aria-labelledby="login-title" hidden>
+      <h1 class="panel-head" id="login-title">登录 den</h1>
+      <form id="login-form" class="login-form">
+        <label for="username">用户名</label>
+        <input id="username" name="username" autocomplete="username" required maxlength="256">
+        <label for="password">密码</label>
+        <input id="password" name="password" type="password" autocomplete="current-password" required maxlength="4096">
+        <button type="submit" class="primary">登录</button>
+        <p id="login-error" class="field-error" role="alert" hidden></p>
+      </form>
+    </section>
+    <div id="dashboard" class="container" hidden>
+      <div class="page-head">
+        <div class="heading"><h1 id="page-title">状态总览</h1><span id="demo" class="demo-label" hidden>演示模式</span></div>
+        <button id="refresh" type="button" class="secondary">刷新</button>
+      </div>
+      <div id="content"></div>
+    </div>
+    <p id="startup" class="container startup" role="status">正在读取管理界面…</p>
+  </main>
+  <footer id="actions" class="action-bar" hidden>
+    <div class="action-inner">
+      <span id="notice" role="status" aria-live="polite"></span>
+      <button id="apply" type="button" class="primary">保存并应用</button>
+    </div>
+  </footer>
+</body>
+</html>
